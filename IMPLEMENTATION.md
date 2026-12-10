@@ -414,7 +414,7 @@ doğru mesajı göstermek için mesaj metnini AYRIŞTIRMA, `reason`'a bak:
 | `refresh_interrupted`, `session_ended`, `no_session` | `AuthRequiredError` | Yenilenecek geçerli oturum yok | `login()` |
 | `network_error`, `discovery_failed`, `token_endpoint_error` | `AuthUnavailableError` | Ağ / IdP geçici sorunu | "Bağlantı sorunu, tekrar dene" |
 | `storage_unavailable` | `AuthUnavailableError` | Tarayıcı depolamaya yazmıyor (gizli mod, engel) | "Tarayıcı ayarların girişe izin vermiyor" |
-| `session_changed` | `AuthUnavailableError` | Başka sekme oturumu tam o sırada değiştirdi | Tekrar dene (genelde kendiliğinden düzelir) |
+| `session_changed` | `AuthUnavailableError` | Yenileme hazırlanırken ya da yoldayken başka bir giriş oturumu değiştirdi; yeni oturum canlı (kendini yenileyebilir) | Tekrar dene — girişe YÖNLENDİRME |
 
 Tipler `AuthRequiredReason` / `AuthUnavailableReason` olarak hem core'dan hem
 `@hayrat/hesabim-vue`'dan export edilir. `reason` asla sunucu metni, claim ya da
@@ -858,7 +858,8 @@ refresh ve süren oturum bozulmaz:
 
 Bilinen iki sınır: (1) token yaşından küçük bir geri sıçramanın ardından sayfa
 yenilenirse en fazla ~10 dk süresi geçmiş bir access token verilebilir — API 401
-döner, bir sonraki çağrıda SDK yeniler; (2) `offline_access` yoksa saatin ileri
+döner. 401 tek başına yenileme başlatmaz: SDK, token'ın yerel süresi (cihaz
+saati ya da monoton saat) dolduğunda yeniler ve durum kendiliğinden düzelir; (2) `offline_access` yoksa saatin ileri
 sıçraması oturumu yerelde bitirir (`isAuthenticated()` false) — yenileyecek
 token yoktur.
 

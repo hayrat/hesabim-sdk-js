@@ -47,8 +47,10 @@ export type AuthRequiredReason =
  * - `invalid_token_response` — a refresh answered with a token set this SDK
  *   will not accept (the next call then requires sign-in).
  * - `storage_unavailable` — Web Storage refused a write the step depends on.
- * - `session_changed` — another tab replaced the session while this refresh was
- *   being prepared.
+ * - `session_changed` — another sign-in replaced the session while this refresh
+ *   was being prepared or in flight, and the replacement could not answer this
+ *   call yet. The replacement is a live session (it holds a refresh token):
+ *   retry, do not send the user to sign in.
  * - `unknown` — constructed without a reason (application code).
  */
 export type AuthUnavailableReason =

@@ -179,7 +179,7 @@ application can tell the user *why* without parsing messages:
 | `token_endpoint_error` | The token endpoint answered with an error status that is not an OAuth error the SDK acts on. |
 | `invalid_token_response` | A refresh answered with a token set the SDK will not accept (the next call requires sign-in). |
 | `storage_unavailable` | Web Storage refused a write the step needs (`login()`'s flow, or the refresh marker). |
-| `session_changed` | Another tab replaced the session while this refresh was being prepared. |
+| `session_changed` | Another sign-in replaced the session while this refresh was being prepared or in flight. The replacement is live (it can renew itself) — retry, do not sign the user out. |
 
 Both unions also contain `unknown`, for an error constructed without a reason.
 The types are exported as `AuthRequiredReason` / `AuthUnavailableReason` (and
@@ -298,8 +298,9 @@ Known limits, both self-healing or inherent:
 
 1. A backward clock jump *smaller than the token's age*, followed by a page
    reload, can hand out an access token that expired up to ~10 minutes ago
-   (the reloaded page cannot know how old it really is). The API answers 401,
-   and the next `getAccessToken()` after expiry refreshes.
+   (the reloaded page cannot know how old it really is). The API answers 401.
+   A 401 does not itself trigger a refresh: the SDK refreshes once the token's
+   local deadline (device clock or monotonic clock) passes, and it heals then.
 2. Without `offline_access` there is no refresh token, so a forward jump past
    the access token's expiry ends the session locally — `isAuthenticated()`
    becomes `false` and the user signs in again.

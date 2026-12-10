@@ -10,12 +10,16 @@ import {
   REDIRECT_URI,
   captureNavigation,
   deferred,
+  idToken,
+  installClock,
   installFetch,
   jsonResponse,
   nowSec,
   otherTabWrites,
   readStored,
+  seedFlow,
   seedSession,
+  setUrl,
   storedRecord,
   tokenResponse,
 } from './test-support/harness.js';
@@ -91,6 +95,83 @@ describe('a refresh answer that arrives after the session it rotated is gone', (
 
     await expect(pending).resolves.toBe(newer.access_token);
     expect(readStored()?.refresh_token).toBe('refresh-from-new-login');
+  });
+});
+
+describe('a refresh answer that arrives after a NEW sign-in replaced the session', () => {
+  /**
+   * Tab A's refresh POST is in flight when a sign-in completes (a real
+   * handleCallback, in another client instance) and stores a new session. The
+   * clock then jumps an hour forward, so the replacement's access token is no
+   * longer usable when A's stale answer arrives.
+   */
+  async function raceWithSignIn(opts: {
+    replacementHasRefreshToken: boolean;
+    jumpSec: number;
+  }): Promise<{ pending: Promise<string>; replacementAccess: string; calls: { tokenCalls: URLSearchParams[] } }> {
+    const clock = installClock();
+    seedSession({ expires_at: nowSec() - 10, refresh_token: 'refresh-old' });
+    const flow = seedFlow();
+    const refreshAnswer = deferred<Response>();
+    const signInBody = tokenResponse({
+      id_token: idToken({ nonce: flow.nonce }),
+      refresh_token: opts.replacementHasRefreshToken ? 'refresh-new-login' : undefined,
+    });
+    const calls = installFetch({
+      token: (body) =>
+        body.get('grant_type') === 'authorization_code' ? jsonResponse(signInBody) : refreshAnswer.promise,
+    });
+    const tabA = client();
+    const callbackTab = client();
+
+    const pending = tabA.getAccessToken();
+    await vi.waitFor(() => {
+      expect(calls.tokenCalls).toHaveLength(1);
+    });
+
+    setUrl(`/callback?code=abc&state=${flow.state}`);
+    await callbackTab.handleCallback();
+    expect(readStored()?.access_token).toBe(signInBody['access_token']);
+
+    clock.jump(opts.jumpSec);
+    refreshAnswer.resolve(jsonResponse(tokenResponse({ refresh_token: 'refresh-rotated-old' })));
+    return { pending, replacementAccess: signInBody['access_token'] as string, calls };
+  }
+
+  it('hands out the replacement s token when it is usable', async () => {
+    const { pending, replacementAccess } = await raceWithSignIn({
+      replacementHasRefreshToken: true,
+      jumpSec: 0,
+    });
+
+    await expect(pending).resolves.toBe(replacementAccess);
+    expect(readStored()?.refresh_token).toBe('refresh-new-login');
+  });
+
+  it('reports session_changed — not "sign in again" — when the replacement can renew itself', async () => {
+    const { pending, replacementAccess, calls } = await raceWithSignIn({
+      replacementHasRefreshToken: true,
+      jumpSec: 3600,
+    });
+
+    const rejection = await pending.catch((err: unknown) => err);
+    expect(rejection).toBeInstanceOf(AuthUnavailableError);
+    expect(rejection).not.toBeInstanceOf(AuthRequiredError);
+    expect((rejection as AuthUnavailableError).reason).toBe('session_changed');
+    // The live replacement is untouched, and the stale answer was not stored.
+    expect(readStored()?.access_token).toBe(replacementAccess);
+    expect(readStored()?.refresh_token).toBe('refresh-new-login');
+    expect(readStored()?.refresh_pending).toBeUndefined();
+    expect(calls.tokenCalls).toHaveLength(2);
+  });
+
+  it('ends the session when the replacement can neither be used nor renewed', async () => {
+    const { pending } = await raceWithSignIn({ replacementHasRefreshToken: false, jumpSec: 3600 });
+
+    const rejection = await pending.catch((err: unknown) => err);
+    expect(rejection).toBeInstanceOf(AuthRequiredError);
+    expect((rejection as AuthRequiredError).reason).toBe('session_ended');
+    expect(readStored()).toBeNull();
   });
 });
 

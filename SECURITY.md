@@ -38,7 +38,8 @@ Two residual limits are accepted and documented there:
 1. A backward clock jump smaller than the access token's age, followed by a
    reload, can hand out an expired access token for less than 10 minutes. The
    resource server rejects it (401) — signature and `exp` are always verified
-   server-side — and the SDK refreshes on the next call after expiry.
+   server-side. A 401 does not itself trigger a refresh; the SDK refreshes
+   once the token's local deadline passes.
 2. Without `offline_access`, a forward clock jump past the access token's
    expiry ends the session locally (`isAuthenticated()` is `false`).
 

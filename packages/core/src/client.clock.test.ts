@@ -293,10 +293,9 @@ describe('clock jumps in a running session', () => {
     expect(calls.tokenCalls).toHaveLength(1);
   });
 
-  it('anchors a token this document received at the moment before its POST', async () => {
-    // Same scenario, for a token from this page's own code exchange: the guard
-    // starts at the request, not at the first read, so slow networks only
-    // make it more conservative.
+  it('catches the same small backward jump for a token this document received itself', async () => {
+    // Same scenario, for a token from this page's own code exchange, whose
+    // deadline is set by the exchange rather than at a first read.
     const clock = deviceClock();
     const { subject, calls } = await signInViaCallback();
     const signedIn = readStored()?.access_token;
@@ -307,6 +306,67 @@ describe('clock jumps in a running session', () => {
 
     clock.advance(80);
     await expect(subject.getAccessToken()).resolves.not.toBe(signedIn);
+    expect(calls.tokenCalls).toHaveLength(2);
+  });
+
+  /**
+   * The POST takes 40 s (both clocks move while the token endpoint answers).
+   * Then 540 s pass: 580 s since the request started, 540 s since the answer.
+   * The wall clock was stamped at the ANSWER (obtained_at), so by it the token
+   * still has 60 s left — only the monotonic guard can decide, and anchored at
+   * the moment BEFORE the POST it is past its 30 s margin (580 >= 570), while
+   * an anchor taken after the POST would not be (540 < 610).
+   */
+  const SLOW_POST_SEC = 40;
+  const AFTER_ANSWER_SEC = 540;
+
+  it('anchors a code-exchange token at the moment before its POST, not at the answer', async () => {
+    const clock = deviceClock();
+    const flow = seedFlow();
+    const calls = installFetch({
+      token: (body) => {
+        if (body.get('grant_type') === 'authorization_code') {
+          clock.advance(SLOW_POST_SEC);
+          return jsonResponse(tokenResponse({ id_token: idToken({ nonce: flow.nonce }) }));
+        }
+        return jsonResponse(tokenResponse());
+      },
+    });
+    setUrl(`/callback?code=abc&state=${flow.state}`);
+    const subject = client();
+    await subject.handleCallback();
+    const signedIn = readStored();
+
+    clock.advance(AFTER_ANSWER_SEC);
+    expect(nowSec()).toBeLessThan((signedIn?.expires_at ?? 0) - 30); // the wall clock says "fine"
+
+    await expect(subject.getAccessToken()).resolves.not.toBe(signedIn?.access_token);
+    expect(calls.tokenCalls).toHaveLength(2);
+    expect(calls.tokenCalls[1]?.get('grant_type')).toBe('refresh_token');
+  });
+
+  it('anchors a refreshed token at the moment before its POST, not at the answer', async () => {
+    const clock = deviceClock();
+    seedSession({ expires_at: nowSec() - 10 });
+    let slow = true;
+    const calls = installFetch({
+      token: () => {
+        if (slow) {
+          slow = false;
+          clock.advance(SLOW_POST_SEC);
+        }
+        return jsonResponse(tokenResponse());
+      },
+    });
+    const subject = client();
+    const first = await subject.getAccessToken();
+    const rotated = readStored();
+    expect(rotated?.access_token).toBe(first);
+
+    clock.advance(AFTER_ANSWER_SEC);
+    expect(nowSec()).toBeLessThan((rotated?.expires_at ?? 0) - 30);
+
+    await expect(subject.getAccessToken()).resolves.not.toBe(first);
     expect(calls.tokenCalls).toHaveLength(2);
   });
 

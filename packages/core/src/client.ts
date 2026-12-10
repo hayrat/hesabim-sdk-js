@@ -477,8 +477,22 @@ class Client implements HesabimClient {
     // the newer one. Re-read synchronously and discard the stale answer.
     const after = this.store.read();
     if (!after || !after.refresh_pending || after.refresh_token !== refreshToken) {
-      if (after && after.refresh_token !== refreshToken && this.isUsableAccessToken(after)) {
-        return after.access_token;
+      if (after && after.refresh_token !== refreshToken) {
+        // REPLACED by another session (a sign-in completed elsewhere). Its
+        // live token answers the caller. If it cannot, it is still a session
+        // this call must not report as gone: AuthRequiredError means "the
+        // session was discarded", and this one can renew itself.
+        if (this.isUsableAccessToken(after)) return after.access_token;
+        if (after.refresh_token !== undefined) {
+          throw new AuthUnavailableError('the stored session changed while its refresh was in flight', {
+            reason: 'session_changed',
+          });
+        }
+        // The replacement can neither be used nor renewed: it is over.
+        this.store.clear();
+        throw new AuthRequiredError('the replacement session has no usable token and cannot renew', {
+          reason: 'session_ended',
+        });
       }
       throw new AuthRequiredError('the session ended while its refresh was in flight', {
         reason: 'session_ended',
