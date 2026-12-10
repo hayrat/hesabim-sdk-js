@@ -16,6 +16,12 @@ export type { HayratScope, HesabimConfig, HesabimUser } from '@hayrat/hesabim-co
 // the core package could yield different identities, and an `instanceof` that
 // silently answers false is a re-login prompt that never appears.
 export { AuthRequiredError, AuthUnavailableError, CallbackError } from '@hayrat/hesabim-core';
+export type {
+  AuthRequiredErrorOptions,
+  AuthRequiredReason,
+  AuthUnavailableErrorOptions,
+  AuthUnavailableReason,
+} from '@hayrat/hesabim-core';
 
 /** What `useHesabim()` returns. A thin projection of the core client. */
 export interface HesabimVue {

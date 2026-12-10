@@ -145,7 +145,9 @@ class Client implements HesabimClient {
     if (!this.transient.save(flow)) {
       // Without sessionStorage the callback cannot find this flow, so the
       // round trip through the IdP would end in a guaranteed failure.
-      throw new AuthUnavailableError('this browser will not store the sign-in flow (sessionStorage)');
+      throw new AuthUnavailableError('this browser will not store the sign-in flow (sessionStorage)', {
+        reason: 'storage_unavailable',
+      });
     }
 
     const url = new URL(discovery.authorizationEndpoint);
@@ -178,18 +180,22 @@ class Client implements HesabimClient {
     if (states.length !== 1) {
       throw new AuthRequiredError(
         'the callback URL does not carry exactly one state parameter',
+        { reason: 'invalid_callback' },
       );
     }
     const state = states[0] as string;
     if (state.length === 0) {
-      throw new AuthRequiredError('the callback URL carries an empty state parameter');
+      throw new AuthRequiredError('the callback URL carries an empty state parameter', {
+        reason: 'invalid_callback',
+      });
     }
 
     // (2) find and CONSUME the flow this state belongs to
     const flow = this.transient.consume(state);
     if (!flow) {
       throw new AuthRequiredError(
-        'the callback state does not match a sign-in started in this browser, or it expired',
+        'the callback state does not match a pending sign-in started in this tab',
+        { reason: 'invalid_state' },
       );
     }
 
@@ -197,10 +203,14 @@ class Client implements HesabimClient {
       const errors = params.getAll('error');
       const codes = params.getAll('code');
       if (errors.length > 1 || codes.length > 1) {
-        throw new AuthRequiredError('the callback URL carries duplicate parameters');
+        throw new AuthRequiredError('the callback URL carries duplicate parameters', {
+          reason: 'invalid_callback',
+        });
       }
       if (errors.length === 1 && codes.length === 1) {
-        throw new AuthRequiredError('the callback URL carries both a code and an error');
+        throw new AuthRequiredError('the callback URL carries both a code and an error', {
+          reason: 'invalid_callback',
+        });
       }
 
       // (3) only now is the server's error honoured
@@ -211,7 +221,9 @@ class Client implements HesabimClient {
       // (4) and only now is a code required
       const code = codes[0];
       if (code === undefined || code.length === 0) {
-        throw new AuthRequiredError('the callback URL carries no authorization code');
+        throw new AuthRequiredError('the callback URL carries no authorization code', {
+          reason: 'invalid_callback',
+        });
       }
 
       const tokens = await this.exchangeCode(code, flow);
@@ -259,7 +271,7 @@ class Client implements HesabimClient {
   async getAccessToken(): Promise<string> {
     const record = this.store.read();
     if (!record) {
-      throw new AuthRequiredError('there is no stored session');
+      throw new AuthRequiredError('there is no stored session', { reason: 'no_session' });
     }
     // A `refresh_pending` marker is NOT read here. It means "some tab is
     // rotating", and only the holder of the refresh lock can tell that apart
@@ -384,20 +396,24 @@ class Client implements HesabimClient {
     // done the whole rotation already.
     const record = this.store.read();
     if (!record) {
-      throw new AuthRequiredError('there is no stored session to refresh');
+      throw new AuthRequiredError('there is no stored session to refresh', { reason: 'no_session' });
     }
     if (record.refresh_pending) {
       // Lock half of the marker rule. Nobody can be mid-POST while this lock is
       // held, so a marker here belongs to an attempt that never finished.
       this.store.clear();
-      throw new AuthRequiredError('a previous refresh never completed; sign in again');
+      throw new AuthRequiredError('a previous refresh never completed; sign in again', {
+        reason: 'refresh_interrupted',
+      });
     }
     if (this.isUsableAccessToken(record)) return record.access_token;
 
     const refreshToken = record.refresh_token;
     if (refreshToken === undefined) {
       this.store.clear();
-      throw new AuthRequiredError('the access token is unusable and there is no refresh token');
+      throw new AuthRequiredError('the access token is unusable and there is no refresh token', {
+        reason: 'session_ended',
+      });
     }
 
     // Discovery BEFORE the marker: a discovery failure must not leave one
@@ -412,19 +428,25 @@ class Client implements HesabimClient {
     // replaced.
     const current = this.store.read();
     if (!current) {
-      throw new AuthRequiredError('the session was signed out while the refresh was being prepared');
+      throw new AuthRequiredError('the session was signed out while the refresh was being prepared', {
+        reason: 'session_ended',
+      });
     }
     if (current.refresh_pending) {
       // Same verdict as above: nobody can be mid-POST while this lock is held.
       this.store.clear();
-      throw new AuthRequiredError('a previous refresh never completed; sign in again');
+      throw new AuthRequiredError('a previous refresh never completed; sign in again', {
+        reason: 'refresh_interrupted',
+      });
     }
     if (current.refresh_token !== refreshToken) {
       // The session this call set out to rotate is gone. If its replacement is
       // live, that answers the caller; rotating a token this path never read
       // synchronously is exactly the clobbering this guard exists to prevent.
       if (this.isUsableAccessToken(current)) return current.access_token;
-      throw new AuthUnavailableError('the stored session changed while the refresh was being prepared');
+      throw new AuthUnavailableError('the stored session changed while the refresh was being prepared', {
+        reason: 'session_changed',
+      });
     }
 
     const body = new URLSearchParams();
@@ -458,7 +480,9 @@ class Client implements HesabimClient {
       if (after && after.refresh_token !== refreshToken && this.isUsableAccessToken(after)) {
         return after.access_token;
       }
-      throw new AuthRequiredError('the session ended while its refresh was in flight');
+      throw new AuthRequiredError('the session ended while its refresh was in flight', {
+        reason: 'session_ended',
+      });
     }
 
     if (!response.ok) {
@@ -469,10 +493,13 @@ class Client implements HesabimClient {
         // alone, because the backend deliberately answers `server_error` when
         // it is having an outage precisely so clients keep their tokens.
         this.store.clear();
-        throw new AuthRequiredError('the refresh token was rejected; sign in again');
+        throw new AuthRequiredError('the refresh token was rejected; sign in again', {
+          reason: 'refresh_rejected',
+        });
       }
       throw new AuthUnavailableError(
         `the token endpoint answered the refresh with status ${response.status}`,
+        { reason: 'token_endpoint_error' },
       );
     }
 
@@ -490,6 +517,7 @@ class Client implements HesabimClient {
       // than a replay.
       throw new AuthUnavailableError(
         'the token endpoint returned a refresh response this SDK will not accept',
+        { reason: 'invalid_token_response' },
       );
     }
 
@@ -532,6 +560,7 @@ class Client implements HesabimClient {
     this.store.rollback(checkpoint);
     throw new AuthUnavailableError(
       'this browser will not record the refresh, and the previous token could not be withdrawn',
+      { reason: 'storage_unavailable' },
     );
   }
 
@@ -555,6 +584,7 @@ class Client implements HesabimClient {
       if (errorCode) throw new CallbackError(errorCode);
       throw new AuthUnavailableError(
         `the token endpoint answered the code exchange with status ${response.status}`,
+        { reason: 'token_endpoint_error' },
       );
     }
 
@@ -570,6 +600,7 @@ class Client implements HesabimClient {
     if (!tokens) {
       throw new AuthRequiredError(
         'the token endpoint returned a token set this SDK will not accept',
+        { reason: 'invalid_token_response' },
       );
     }
     this.anchorReceivedToken(tokens, monoBeforePost);
@@ -592,7 +623,10 @@ class Client implements HesabimClient {
     } catch (cause) {
       // A blocked CORS preflight lands here too, as an opaque TypeError — see
       // the README: that is what an unregistered SPA origin looks like.
-      throw new AuthUnavailableError('the token endpoint could not be reached', { cause });
+      throw new AuthUnavailableError('the token endpoint could not be reached', {
+        cause,
+        reason: 'network_error',
+      });
     }
   }
 

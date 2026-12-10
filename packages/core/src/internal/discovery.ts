@@ -41,12 +41,16 @@ export async function fetchDiscovery(issuer: string): Promise<Discovery> {
       cache: 'no-store',
     });
   } catch (cause) {
-    throw new AuthUnavailableError('the discovery document could not be fetched', { cause });
+    throw new AuthUnavailableError('the discovery document could not be fetched', {
+      cause,
+      reason: 'discovery_failed',
+    });
   }
 
   if (!response.ok) {
     throw new AuthUnavailableError(
       `the discovery document request failed with status ${response.status}`,
+      { reason: 'discovery_failed' },
     );
   }
 
@@ -54,16 +58,22 @@ export async function fetchDiscovery(issuer: string): Promise<Discovery> {
   try {
     document = await readCappedJsonObject(response);
   } catch (cause) {
-    throw new AuthUnavailableError('the discovery document could not be read', { cause });
+    throw new AuthUnavailableError('the discovery document could not be read', {
+      cause,
+      reason: 'discovery_failed',
+    });
   }
   if (!document) {
-    throw new AuthUnavailableError('the discovery document was not a JSON object');
+    throw new AuthUnavailableError('the discovery document was not a JSON object', {
+      reason: 'discovery_failed',
+    });
   }
 
   const declaredIssuer = document['issuer'];
   if (typeof declaredIssuer !== 'string' || normalizeIssuer(declaredIssuer) !== normalized) {
     throw new AuthUnavailableError(
       'the discovery document names a different issuer than the one configured',
+      { reason: 'discovery_failed' },
     );
   }
 
@@ -71,7 +81,10 @@ export async function fetchDiscovery(issuer: string): Promise<Discovery> {
   try {
     issuerUrl = new URL(normalized);
   } catch (cause) {
-    throw new AuthUnavailableError('the configured issuer is not a URL', { cause });
+    throw new AuthUnavailableError('the configured issuer is not a URL', {
+      cause,
+      reason: 'discovery_failed',
+    });
   }
   const allowHttp = issuerUrl.protocol === 'http:' && isLoopbackHost(issuerUrl.hostname);
 
@@ -95,6 +108,7 @@ function requireEndpoint(
   if (!url) {
     throw new AuthUnavailableError(
       `the discovery document has no usable absolute https ${field}`,
+      { reason: 'discovery_failed' },
     );
   }
   return url.toString();

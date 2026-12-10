@@ -401,6 +401,25 @@ Callback sayfasını yenilemek kodu ikinci kez harcamaya çalışır ve
 `AuthRequiredError` verir — bu normaldir; kullanıcıyı `login()`'e yönlendir.
 Kod 2 dakika geçerli ve tek kullanımlıktır.
 
+**Neden başarısız oldu? (SDK 0.2.0+):** `AuthRequiredError` ve
+`AuthUnavailableError` sabit, makinece okunur bir `reason` taşır — kullanıcıya
+doğru mesajı göstermek için mesaj metnini AYRIŞTIRMA, `reason`'a bak:
+
+| `reason` | Sınıf | Anlamı | Kullanıcıya |
+|---|---|---|---|
+| `invalid_state` | `AuthRequiredError` | `state` bu sekmede bekleyen bir girişle eşleşmiyor (callback yenilendi, başka sekmede başlatıldı) | "Bu giriş bağlantısı kullanılmış, tekrar giriş yap" |
+| `invalid_callback` | `AuthRequiredError` | Callback URL'i bozuk (state/code yok ya da çift) | "Tekrar dene" |
+| `invalid_token_response` | ikisi de | Token cevabı SDK'nın kabul etmediği biçimde | "Giriş tamamlanamadı, tekrar dene" |
+| `refresh_rejected` | `AuthRequiredError` | Oturum IdP'de kapatılmış / süresi dolmuş | "Oturumun sona erdi, tekrar giriş yap" |
+| `refresh_interrupted`, `session_ended`, `no_session` | `AuthRequiredError` | Yenilenecek geçerli oturum yok | `login()` |
+| `network_error`, `discovery_failed`, `token_endpoint_error` | `AuthUnavailableError` | Ağ / IdP geçici sorunu | "Bağlantı sorunu, tekrar dene" |
+| `storage_unavailable` | `AuthUnavailableError` | Tarayıcı depolamaya yazmıyor (gizli mod, engel) | "Tarayıcı ayarların girişe izin vermiyor" |
+| `session_changed` | `AuthUnavailableError` | Başka sekme oturumu tam o sırada değiştirdi | Tekrar dene (genelde kendiliğinden düzelir) |
+
+Tipler `AuthRequiredReason` / `AuthUnavailableReason` olarak hem core'dan hem
+`@hayrat/hesabim-vue`'dan export edilir. `reason` asla sunucu metni, claim ya da
+token baytı taşımaz. `CallbackError.code` aynen kalır.
+
 ### 5.5 API çağrıları — token ekleyen sarmalayıcı
 
 Her API çağrısından **hemen önce** `getAccessToken()` çağır. Süresi dolmak

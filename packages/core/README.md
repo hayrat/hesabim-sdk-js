@@ -159,6 +159,42 @@ an authorization answer about a rounded id is an answer about a different place.
 `error_description` is never put into an exception, and no token byte or claim
 value ever appears in a message. Machine-readable codes only.
 
+Since 0.2.0 the two SDK-owned classes also carry a stable `reason`, so an
+application can tell the user *why* without parsing messages:
+
+| `AuthRequiredError.reason` | When |
+| --- | --- |
+| `no_session` | Nothing is stored. |
+| `invalid_callback` | The callback URL is malformed (no / several `state`, duplicated parameters, `code` and `error` together, no `code`). |
+| `invalid_state` | The callback's `state` matches no pending sign-in in this tab — already used (a reloaded callback page), or started in another tab or browser. |
+| `invalid_token_response` | The code exchange returned a token set the SDK will not accept. |
+| `refresh_rejected` | The IdP rejected the refresh token (`invalid_grant`): revoked, expired, or signed out elsewhere. |
+| `refresh_interrupted` | An earlier refresh never recorded its answer; the token is not replayed. |
+| `session_ended` | The session ended while the call was running, or the access token is unusable and there is no refresh token. |
+
+| `AuthUnavailableError.reason` | When |
+| --- | --- |
+| `discovery_failed` | The discovery document could not be fetched, read or accepted. |
+| `network_error` | The token endpoint could not be reached (a CORS block looks the same). |
+| `token_endpoint_error` | The token endpoint answered with an error status that is not an OAuth error the SDK acts on. |
+| `invalid_token_response` | A refresh answered with a token set the SDK will not accept (the next call requires sign-in). |
+| `storage_unavailable` | Web Storage refused a write the step needs (`login()`'s flow, or the refresh marker). |
+| `session_changed` | Another tab replaced the session while this refresh was being prepared. |
+
+Both unions also contain `unknown`, for an error constructed without a reason.
+The types are exported as `AuthRequiredReason` / `AuthUnavailableReason` (and
+re-exported by `@hayrat/hesabim-vue`). A `reason` never carries server text, a
+claim or a token byte. `CallbackError` is unchanged: its `.code` is the OAuth
+error code.
+
+```ts
+catch (err) {
+  if (err instanceof AuthRequiredError && err.reason === 'invalid_state') {
+    showMessage('This sign-in link was already used. Please sign in again.');
+  }
+}
+```
+
 ## Security notes
 
 **Tokens live in `localStorage`.** This is a deliberate decision, not an

@@ -2,8 +2,13 @@ import { createApp } from 'vue';
 import type { App } from 'vue';
 import { describe, expect, it, vi } from 'vitest';
 import { AuthRequiredError } from '@hayrat/hesabim-core';
-import { createHesabim, useHesabim } from './index.js';
-import type { HesabimVue } from './index.js';
+import {
+  AuthRequiredError as AuthRequiredErrorFromAdapter,
+  AuthUnavailableError as AuthUnavailableErrorFromAdapter,
+  createHesabim,
+  useHesabim,
+} from './index.js';
+import type { AuthRequiredReason, AuthUnavailableReason, HesabimVue } from './index.js';
 
 const ISSUER = 'https://idp.example.com';
 const CLIENT_ID = 'spa-client';
@@ -203,6 +208,17 @@ describe('useHesabim', () => {
     const { api } = mount();
     // No state in the URL: the core client rejects, and the adapter surfaces it.
     await expect(api.handleCallback()).rejects.toBeInstanceOf(AuthRequiredError);
+  });
+
+  it('surfaces the machine-readable reason, typed through the adapter s own re-exports', async () => {
+    const { api } = mount();
+    const error = await api.handleCallback().catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(AuthRequiredErrorFromAdapter);
+    const reason: AuthRequiredReason = (error as AuthRequiredErrorFromAdapter).reason;
+    expect(reason).toBe('invalid_callback');
+    const unavailable: AuthUnavailableReason = new AuthUnavailableErrorFromAdapter('x').reason;
+    expect(unavailable).toBe('unknown');
   });
 
   it('gives every app instance its own client state', () => {
