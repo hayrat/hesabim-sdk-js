@@ -1,7 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
-import { FLOW_KEY_PREFIX, STORAGE_KEY, nowSec } from '../test-support/harness.js';
+import { DAY_SEC, FLOW_KEY_PREFIX, STORAGE_KEY, installClock, nowSec } from '../test-support/harness.js';
 import type { FlowState } from './transient.js';
-import { FLOW_TTL_SEC, TransientStore } from './transient.js';
+import { MAX_FLOWS, TransientStore } from './transient.js';
+
+function flowKeys(): string[] {
+  const keys: string[] = [];
+  for (let i = 0; i < window.sessionStorage.length; i += 1) {
+    const key = window.sessionStorage.key(i);
+    if (key !== null && key.startsWith(FLOW_KEY_PREFIX)) keys.push(key.slice(FLOW_KEY_PREFIX.length));
+  }
+  return keys.sort();
+}
 
 function flow(overrides: Partial<FlowState> = {}): FlowState {
   return {
@@ -20,7 +29,8 @@ describe('TransientStore', () => {
     const saved = flow({ return_to: '/reports' });
     store.save(saved);
 
-    expect(store.consume('state-1')).toEqual(saved);
+    // `seq` is assigned by the store: the first flow of the tab is 1.
+    expect(store.consume('state-1')).toEqual({ ...saved, seq: 1 });
   });
 
   it('is single use', () => {
@@ -31,28 +41,71 @@ describe('TransientStore', () => {
     expect(store.consume('state-1')).toBeNull();
   });
 
-  it('removes the record even when it is too old to use', () => {
+  it('never ages a flow by the wall clock: an old created_at is still consumed, once', () => {
+    // 0.1 refused a flow older than 15 minutes BY THE DEVICE CLOCK, so a clock
+    // change between login() and the callback killed the sign-in. The IdP
+    // bounds a pending authorization server-side; this store does not.
     const store = new TransientStore(STORAGE_KEY);
-    store.save(flow({ created_at: nowSec() - FLOW_TTL_SEC - 1 }));
-
-    expect(store.consume('state-1')).toBeNull();
-    expect(window.sessionStorage.getItem(`${FLOW_KEY_PREFIX}state-1`)).toBeNull();
-  });
-
-  it('accepts a flow that is just inside the TTL', () => {
-    const store = new TransientStore(STORAGE_KEY);
-    store.save(flow({ created_at: nowSec() - FLOW_TTL_SEC + 5 }));
+    store.save(flow({ created_at: nowSec() - DAY_SEC }));
 
     expect(store.consume('state-1')).not.toBeNull();
+    expect(window.sessionStorage.getItem(`${FLOW_KEY_PREFIX}state-1`)).toBeNull();
+    expect(store.consume('state-1')).toBeNull();
   });
 
-  it('keeps two parallel sign-ins apart', () => {
+  it('survives the device clock moving a day either way between save and consume', () => {
+    for (const shift of [-DAY_SEC, DAY_SEC]) {
+      const clock = installClock();
+      const store = new TransientStore(STORAGE_KEY);
+      store.save(flow({ created_at: nowSec() }));
+      clock.jump(shift);
+
+      expect(store.consume('state-1'), `shift ${shift}`).not.toBeNull();
+    }
+  });
+
+  it('keeps two parallel sign-ins apart until one of them completes', () => {
     const store = new TransientStore(STORAGE_KEY);
     store.save(flow({ state: 'state-a', code_verifier: 'verifier-a' }));
     store.save(flow({ state: 'state-b', code_verifier: 'verifier-b' }));
+    expect(flowKeys()).toEqual(['state-a', 'state-b']);
 
     expect(store.consume('state-b')?.code_verifier).toBe('verifier-b');
-    expect(store.consume('state-a')?.code_verifier).toBe('verifier-a');
+  });
+
+  it('removes the tab s other flows once one is consumed', () => {
+    // Deliberate: with no clock to age them, the attempts that did NOT finish
+    // would otherwise stay redeemable for the life of the tab.
+    const store = new TransientStore(STORAGE_KEY);
+    store.save(flow({ state: 'state-a' }));
+    store.save(flow({ state: 'state-b' }));
+    store.save(flow({ state: 'state-c' }));
+    window.sessionStorage.setItem('unrelated.key', 'kept');
+
+    expect(store.consume('state-b')).not.toBeNull();
+
+    expect(flowKeys()).toEqual([]);
+    expect(store.consume('state-a')).toBeNull();
+    expect(window.sessionStorage.getItem('unrelated.key')).toBe('kept');
+  });
+
+  it('does not remove other flows when the state matches nothing', () => {
+    const store = new TransientStore(STORAGE_KEY);
+    store.save(flow({ state: 'state-a' }));
+
+    expect(store.consume('forged')).toBeNull();
+    expect(flowKeys()).toEqual(['state-a']);
+  });
+
+  it('numbers flows in save order', () => {
+    const store = new TransientStore(STORAGE_KEY);
+    store.save(flow({ state: 'state-a' }));
+    store.save(flow({ state: 'state-b' }));
+    const seqOf = (state: string): unknown =>
+      (JSON.parse(window.sessionStorage.getItem(FLOW_KEY_PREFIX + state) as string) as FlowState).seq;
+
+    expect(seqOf('state-a')).toBe(1);
+    expect(seqOf('state-b')).toBe(2);
   });
 
   it('returns null for an unknown state', () => {
@@ -81,15 +134,52 @@ describe('TransientStore', () => {
     expect(store.consume('state-1')).toBeNull();
   });
 
-  it('sweeps expired flows when a new one is saved', () => {
+  it('caps the tab at MAX_FLOWS, evicting the lowest seq first', () => {
     const store = new TransientStore(STORAGE_KEY);
-    store.save(flow({ state: 'old', created_at: nowSec() - FLOW_TTL_SEC - 1 }));
-    expect(window.sessionStorage.getItem(`${FLOW_KEY_PREFIX}old`)).not.toBeNull();
+    for (let i = 1; i <= MAX_FLOWS; i += 1) store.save(flow({ state: `s${i}` }));
+    expect(flowKeys()).toHaveLength(MAX_FLOWS);
+
+    store.save(flow({ state: 'newest' }));
+
+    expect(flowKeys()).toHaveLength(MAX_FLOWS);
+    expect(flowKeys()).not.toContain('s1');
+    expect(flowKeys()).toContain('s2');
+    expect(flowKeys()).toContain('newest');
+  });
+
+  it('orders by seq, not by created_at — the clock plays no part in eviction', () => {
+    const store = new TransientStore(STORAGE_KEY);
+    // The first flow claims to be the newest by the clock; it is still the
+    // oldest by save order, and that is what goes.
+    store.save(flow({ state: 's1', created_at: nowSec() + DAY_SEC }));
+    for (let i = 2; i <= MAX_FLOWS + 1; i += 1) {
+      store.save(flow({ state: `s${i}`, created_at: nowSec() - DAY_SEC }));
+    }
+
+    expect(flowKeys()).not.toContain('s1');
+    expect(flowKeys()).toHaveLength(MAX_FLOWS);
+  });
+
+  it('treats a 0.1 flow without seq as the oldest', () => {
+    const store = new TransientStore(STORAGE_KEY);
+    window.sessionStorage.setItem(`${FLOW_KEY_PREFIX}legacy`, JSON.stringify(flow({ state: 'legacy' })));
+    for (let i = 1; i <= MAX_FLOWS; i += 1) store.save(flow({ state: `s${i}` }));
+
+    expect(flowKeys()).not.toContain('legacy');
+    expect(flowKeys()).toHaveLength(MAX_FLOWS);
+  });
+
+  it('evicts malformed flow records when a new one is saved', () => {
+    const store = new TransientStore(STORAGE_KEY);
+    window.sessionStorage.setItem(`${FLOW_KEY_PREFIX}broken`, '{oops');
+    window.sessionStorage.setItem(
+      `${FLOW_KEY_PREFIX}bad-seq`,
+      JSON.stringify({ ...flow({ state: 'bad-seq' }), seq: -1 }),
+    );
 
     store.save(flow({ state: 'new' }));
 
-    expect(window.sessionStorage.getItem(`${FLOW_KEY_PREFIX}old`)).toBeNull();
-    expect(window.sessionStorage.getItem(`${FLOW_KEY_PREFIX}new`)).not.toBeNull();
+    expect(flowKeys()).toEqual(['new']);
   });
 
   it('does not hand back a record it could not remove', () => {
@@ -114,16 +204,17 @@ describe('TransientStore', () => {
     expect(store.consume('state-1')).toBeNull();
   });
 
-  it('refuses a flow stamped in the future', () => {
-    // Without the lower bound, a future timestamp pushes the TTL out as far as
-    // whoever wrote it likes.
+  it('accepts a flow stamped in the future — that is a clock that moved back, not an attack', () => {
+    // 0.1 refused it to stop a future stamp stretching the TTL. There is no
+    // TTL to stretch any more, and refusing it broke sign-in for a user whose
+    // clock was corrected backwards mid-flow.
     const store = new TransientStore(STORAGE_KEY);
     window.sessionStorage.setItem(
       `${FLOW_KEY_PREFIX}state-1`,
-      JSON.stringify(flow({ created_at: nowSec() + 5 })),
+      JSON.stringify(flow({ created_at: nowSec() + DAY_SEC })),
     );
 
-    expect(store.consume('state-1')).toBeNull();
+    expect(store.consume('state-1')).not.toBeNull();
   });
 
   it('refuses a created_at that is not a whole number of seconds', () => {

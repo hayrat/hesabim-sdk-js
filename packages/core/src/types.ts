@@ -42,7 +42,12 @@ export interface HesabimConfig {
   scopes?: string;
   /** Must also be registered with the IdP, which validates it. */
   postLogoutRedirectUri?: string;
-  /** Leeway applied to ID token `exp`/`iat`. Default: 30. */
+  /**
+   * @deprecated Has no effect since 0.2.0. Tokens are no longer judged against
+   * the device clock, so there is no leeway to configure. Still accepted (and
+   * still validated as a finite, non-negative number) so existing
+   * configurations keep compiling and behaving the same.
+   */
   clockSkewSec?: number;
   /**
    * Optional hierarchy resolver, consulted only when an exact scope match

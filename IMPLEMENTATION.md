@@ -820,6 +820,29 @@ sekmeler arası kilitle önler — **refresh'i elle yapmaya çalışma.**
 IdP tarafında çıkış yapıldığında uygulamaya bildirim gitmez: refresh token
 anında ölür, elindeki access token en fazla 10 dk daha geçerli kalır.
 
+**Cihaz saati (SDK 0.2.0+):** Zaman otoritesi yalnız Hesabım sunucusudur.
+Kullanıcının bilgisayar saati saatlerce/günlerce yanlış olsa ya da sayfa açıkken
+değişse de (NTP düzeltmesi, kullanıcının saati ayarlaması, uykudan uyanma) giriş,
+refresh ve süren oturum bozulmaz:
+
+- ID token'ın `exp`/`iat`'i cihaz saatiyle KARŞILAŞTIRILMAZ; yalnız biçimi
+  denetlenir (sonlu sayı, `exp > iat`). Gerekçe: token'ı SDK kendi POST'uyla,
+  TLS üzerinden, nonce'a bağlı olarak aldı — tanım gereği tazedir.
+- Access token'ın tazeliği kayıttaki `obtained_at` + `expires_at` (cihaz saati)
+  ve sayfa içi monoton bir saatle (`performance.now()`) izlenir. Saat ileri ya
+  da geri sıçrarsa SDK token'ı bir kez sessizce yeniler — her zamanki kilit ve
+  marker yolundan, sekmeler arasında tek POST ile.
+- Giriş akışı kaydı (`state`/`nonce`/PKCE) saate göre eskitilmez; bekleyen
+  girişi IdP kendisi sınırlar (istek 10 dk, kod 2 dk ve tek kullanımlık).
+- `clockSkewSec` ayarı artık **etkisizdir** (kabul edilir, bir şey yapmaz);
+  konfigürasyondan silebilirsin.
+
+Bilinen iki sınır: (1) token yaşından küçük bir geri sıçramanın ardından sayfa
+yenilenirse en fazla ~10 dk süresi geçmiş bir access token verilebilir — API 401
+döner, bir sonraki çağrıda SDK yeniler; (2) `offline_access` yoksa saatin ileri
+sıçraması oturumu yerelde bitirir (`isAuthenticated()` false) — yenileyecek
+token yoktur.
+
 ### 8.3 Kesinlikle olmayanlar (tasarım kararı)
 
 - `/userinfo` ucu yok.
@@ -884,6 +907,9 @@ aramaya kalkma. Çözüm koda değil **kayda** dokunmaktır.
 - Token'ı loglama, hata izleyiciye (Sentry vb.) gönderme, URL'e koyma.
 - SDK tarayıcıda imza doğrulamaz (token'ı kendisi TLS üzerinden aldı); bu
   yüzden **backend doğrulaması zorunludur** (§6).
+- SDK token'ları cihaz saatiyle yargılamaz (§8.2). Backend'in `exp`
+  doğrulaması ise sunucu saatiyle yapılır ve vazgeçilmezdir — süresi geçmiş bir
+  token'ı yalnız backend güvenle reddedebilir.
 - `can()` / `getUser()` görünüm içindir; güvenlik sınırı backend'dir.
 
 ---
@@ -962,6 +988,7 @@ aramaya kalkma. Çözüm koda değil **kayda** dokunmaktır.
 | Ağ titremesinde herkes login'e atılıyor | `AuthUnavailableError` da `AuthRequiredError` gibi ele alınmış |
 | Kullanıcılar rastgele çıkıyor | Refresh elle yapılmış / iki client örneği farklı ayarla — SDK'nın kilidi devre dışı |
 | Çıkıştan sonra uygulamaya dönmüyor | `postLogoutRedirectUri` kayıtlı değil |
+| Saati yanlış bilgisayarda "giriş tamamlanamadı" / sık sık yeniden giriş | SDK 0.1.0 kullanılıyor (ID token'ı cihaz saatiyle karşılaştırıyordu) — `@hayrat/hesabim-core` ve `@hayrat/hesabim-vue`'yu **0.2.0**'a yükselt (§8.2) |
 | `login()` hemen `AuthUnavailableError` | Tarayıcı `sessionStorage`'a yazmıyor (gizli mod kısıtı, depolama engeli) — giriş akışı bu tarayıcıda tamamlanamaz |
 | `can('moderator')` false | Kapsamlı rol proje geneli değildir — hedef ver |
 | Token'da e-posta/telefon yok | Yok ve gelmeyecek (§8.3) |

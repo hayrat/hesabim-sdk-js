@@ -57,7 +57,16 @@ Tests sit next to what they cover (`*.test.ts`) and share the fixtures in
 `src/test-support/`.
 
 Security notes (token storage, the signature-verification exemption, multi-tab
-refresh, what a CORS failure looks like) are in the [core package README](packages/core/README.md#security-notes).
+refresh, the device clock, what a CORS failure looks like) are in the
+[core package README](packages/core/README.md#security-notes).
+
+**0.2.0 — the device clock can no longer break sign-in.** 0.1.0 compared the ID
+token's `exp`/`iat` with the user's PC clock, so a clock 30 s slow or an hour
+fast made sign-in and refresh fail. 0.2.0 validates the token set without the
+device clock, keeps access-token freshness correct across clock jumps (stored
+`obtained_at` + an in-memory monotonic guard) and stops aging the sign-in flow
+by the clock. `clockSkewSec` is deprecated and has no effect. Records written by
+0.1.0 keep working. Upgrade both packages together.
 
 ## Releasing
 

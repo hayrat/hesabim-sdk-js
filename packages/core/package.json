@@ -1,6 +1,6 @@
 {
   "name": "@hayrat/hesabim-core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Hayrat Hesabım OIDC browser client — framework agnostic core with zero runtime dependencies.",
   "keywords": [
     "hayrat",

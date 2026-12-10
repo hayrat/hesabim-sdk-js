@@ -6,7 +6,12 @@ export interface ValidatedTokens {
   accessToken: string;
   refreshToken?: string;
   idToken: string;
+  /** Device seconds at which the answer arrived. */
+  obtainedAt: number;
+  /** `obtainedAt + lifetimeSec`, on the device clock. */
   expiresAt: number;
+  /** `floor(expires_in)`: the server's own statement of the access token's life. */
+  lifetimeSec: number;
   user: HesabimUser;
   claims: AccessClaims;
 }
@@ -14,8 +19,12 @@ export interface ValidatedTokens {
 export interface TokenValidationOptions {
   issuer: string;
   clientId: string;
-  clockSkewSec: number;
-  nowSec: number;
+  /**
+   * Device seconds, read AFTER the response arrived. Used only to stamp the
+   * record (`obtained_at`, `expires_at`) on this device's clock — never to
+   * judge the tokens, which carry the server's clock.
+   */
+  obtainedAt: number;
   /** Required on refresh (rotation), optional on the code exchange. */
   requireRefreshToken: boolean;
   /** Present for a code exchange, absent for a refresh. */
@@ -60,29 +69,21 @@ export function validateTokenResponse(
 
   const idOpts =
     opts.nonce === undefined
-      ? {
-          issuer: opts.issuer,
-          clientId: opts.clientId,
-          clockSkewSec: opts.clockSkewSec,
-          nowSec: opts.nowSec,
-        }
-      : {
-          issuer: opts.issuer,
-          clientId: opts.clientId,
-          clockSkewSec: opts.clockSkewSec,
-          nowSec: opts.nowSec,
-          nonce: opts.nonce,
-        };
+      ? { issuer: opts.issuer, clientId: opts.clientId }
+      : { issuer: opts.issuer, clientId: opts.clientId, nonce: opts.nonce };
   const user = validateIdToken(idToken, idOpts);
   if (!user) return null;
 
   const claims = decodeAccessClaims(accessToken, opts.issuer);
   if (!claims) return null;
 
+  const lifetimeSec = Math.floor(expiresIn);
   const validated: ValidatedTokens = {
     accessToken,
     idToken,
-    expiresAt: opts.nowSec + Math.floor(expiresIn),
+    obtainedAt: opts.obtainedAt,
+    expiresAt: opts.obtainedAt + lifetimeSec,
+    lifetimeSec,
     user,
     claims,
   };

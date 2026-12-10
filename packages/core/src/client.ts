@@ -1,9 +1,9 @@
 import { AuthRequiredError, AuthUnavailableError, CallbackError } from './errors.js';
 import type { HayratScope, HesabimClient, HesabimConfig, HesabimUser } from './types.js';
-import { decodeAccessClaims, profileFromIdToken } from './internal/claims.js';
+import { accessTokenLifetimeSec, decodeAccessClaims, profileFromIdToken } from './internal/claims.js';
 import type { Discovery } from './internal/discovery.js';
 import { fetchDiscovery } from './internal/discovery.js';
-import { getWebLocks, hasBrowserGlobals, navigateTo, nowSec } from './internal/env.js';
+import { getWebLocks, hasBrowserGlobals, monoNowMs, navigateTo, nowSec } from './internal/env.js';
 import { readCappedJsonObject } from './internal/http.js';
 import { codeChallengeS256, randomToken } from './internal/pkce.js';
 import type { ScopeResolver } from './internal/scope.js';
@@ -17,7 +17,6 @@ import { oauthErrorCode, validateTokenResponse } from './internal/tokenResponse.
 import { normalizeIssuer, parseAbsoluteUrl, parseIssuerUrl, sanitizeReturnTo } from './internal/url.js';
 
 const DEFAULT_SCOPES = 'openid profile offline_access';
-const DEFAULT_CLOCK_SKEW_SEC = 30;
 
 /**
  * How long before expiry an access token stops being handed out. A token that
@@ -25,6 +24,20 @@ const DEFAULT_CLOCK_SKEW_SEC = 30;
  * understand; refreshing 30 seconds early costs nothing.
  */
 const REFRESH_MARGIN_SEC = 30;
+
+/**
+ * How far the device clock may read BEFORE a record's `obtained_at` before the
+ * record counts as "the clock went backwards". Small corrections (NTP slew, a
+ * VM's jitter) must not cost a refresh token rotation.
+ */
+const BACKWARD_TOLERANCE_SEC = 5;
+
+/**
+ * How many access tokens the monotonic guard remembers. Only the current one
+ * matters; a few more keep a token that briefly reappears (a rolled-back
+ * write, another tab's record) from being re-anchored with a later deadline.
+ */
+const MAX_MONOTONIC_DEADLINES = 4;
 
 /** The parameters `handleCallback` strips out of the address bar when it is done. */
 const CALLBACK_PARAMS = [
@@ -43,7 +56,6 @@ interface ResolvedConfig {
   redirectUri: string;
   scopes: string;
   postLogoutRedirectUri?: string;
-  clockSkewSec: number;
   scopeResolver?: ScopeResolver;
 }
 
@@ -75,6 +87,12 @@ class Client implements HesabimClient {
   private discoveryAttempt: Promise<Discovery> | null = null;
   /** The tab-local single-flight used where Web Locks are unavailable. */
   private localRefresh: Promise<string> | null = null;
+  /**
+   * The monotonic guard: access token → the `performance.now()` instant at
+   * which it stops being usable in THIS document. Insertion-ordered and
+   * bounded; an entry is never moved later once set. See `isUsableAccessToken`.
+   */
+  private readonly monotonicDeadlines = new Map<string, number>();
 
   constructor(config: HesabimConfig) {
     this.cfg = resolveConfig(config);
@@ -119,6 +137,7 @@ class Client implements HesabimClient {
       state,
       nonce,
       code_verifier: verifier,
+      // Informational only: nothing compares it with the clock.
       created_at: nowSec(),
     };
     const returnTo = sanitizeReturnTo(opts?.returnTo, window.location.origin);
@@ -413,6 +432,9 @@ class Client implements HesabimClient {
     body.set('refresh_token', refreshToken);
     body.set('client_id', this.cfg.clientId);
 
+    // `at` is presence-only: never a lease, never expired by time. Whether
+    // the marker is live or abandoned is decided by the refresh lock alone,
+    // so no clock change can turn it into a replay.
     const marked: StoredSession = { ...current, refresh_pending: { at: nowSec() } };
 
     // Written BEFORE the POST, and the POST does not happen unless this
@@ -420,8 +442,10 @@ class Client implements HesabimClient {
     // a reload of this page — may present this refresh token again.
     this.armRefreshMarker(marked);
 
+    const monoBeforePost = monoNowMs();
     const response = await this.postForm(discovery.tokenEndpoint, body);
     const payload = await this.readJsonSafely(response);
+    const obtainedAt = nowSec();
 
     // The POST is an interleaving point too, and neither logout() nor
     // handleCallback() takes the refresh lock. If the record this call marked
@@ -455,8 +479,7 @@ class Client implements HesabimClient {
     const tokens = validateTokenResponse(payload, {
       issuer: this.cfg.issuer,
       clientId: this.cfg.clientId,
-      clockSkewSec: this.cfg.clockSkewSec,
-      nowSec: nowSec(),
+      obtainedAt,
       requireRefreshToken: true,
       // No nonce on refresh: a refreshed ID token deliberately carries none
       // (OIDC Core 12.2). The nonce is checked in the code exchange only.
@@ -470,6 +493,9 @@ class Client implements HesabimClient {
       );
     }
 
+    // Anchored BEFORE the write: the write notifies subscribers, whose
+    // isAuthenticated() would otherwise anchor this token lazily, later.
+    this.anchorReceivedToken(tokens, monoBeforePost);
     // One write: the new token set lands and the marker disappears together.
     this.store.write(this.recordFrom(tokens));
     return tokens.accessToken;
@@ -519,8 +545,10 @@ class Client implements HesabimClient {
     body.set('client_id', this.cfg.clientId);
     body.set('code_verifier', flow.code_verifier);
 
+    const monoBeforePost = monoNowMs();
     const response = await this.postForm(discovery.tokenEndpoint, body);
     const payload = await this.readJsonSafely(response);
+    const obtainedAt = nowSec();
 
     if (!response.ok) {
       const errorCode = oauthErrorCode(payload);
@@ -533,8 +561,7 @@ class Client implements HesabimClient {
     const tokens = validateTokenResponse(payload, {
       issuer: this.cfg.issuer,
       clientId: this.cfg.clientId,
-      clockSkewSec: this.cfg.clockSkewSec,
-      nowSec: nowSec(),
+      obtainedAt,
       // A refresh token only comes back when `offline_access` was requested, so
       // its absence here is legal; on the refresh path it is not.
       requireRefreshToken: false,
@@ -545,6 +572,7 @@ class Client implements HesabimClient {
         'the token endpoint returned a token set this SDK will not accept',
       );
     }
+    this.anchorReceivedToken(tokens, monoBeforePost);
     return tokens;
   }
 
@@ -584,14 +612,91 @@ class Client implements HesabimClient {
       access_token: tokens.accessToken,
       id_token: tokens.idToken,
       expires_at: tokens.expiresAt,
+      obtained_at: tokens.obtainedAt,
     };
     if (tokens.refreshToken !== undefined) record.refresh_token = tokens.refreshToken;
     return record;
   }
 
+  /**
+   * Whether the stored access token may be handed out. ALL of these must hold:
+   *
+   * 1. its claims pass the one decoder;
+   * 2. `now < expires_at - 30` on the device clock — self-consistent even when
+   *    that clock is wrong, because `expires_at` was written on it;
+   * 3. when `obtained_at` is present, `now >= obtained_at - 5`: the clock has
+   *    not gone backwards since the token arrived (a backward jump inflates
+   *    the remaining life rule 2 sees, so the token's age is unknowable);
+   * 4. the monotonic guard has not run out.
+   *
+   * Rules 2 and 3 see the jumps that cross the record's own timestamps; the
+   * guard sees the rest — a backward jump smaller than the token's age, which
+   * would otherwise hand out a token past its real expiry. Unusable means
+   * "refresh" (through the one lock + marker path), never anything more
+   * drastic, so every rule errs towards one extra rotation.
+   */
   private isUsableAccessToken(record: StoredSession): boolean {
-    if (nowSec() >= record.expires_at - REFRESH_MARGIN_SEC) return false;
-    return decodeAccessClaims(record.access_token, this.cfg.issuer) !== null;
+    if (decodeAccessClaims(record.access_token, this.cfg.issuer) === null) return false;
+    const now = nowSec();
+    // Evaluated first so a token is anchored on its FIRST sight even when a
+    // clock rule below already refuses it — a later sight must not be able to
+    // anchor it with a deadline the clock has since inflated.
+    const monotonicOk = this.withinMonotonicDeadline(record, now);
+    if (now >= record.expires_at - REFRESH_MARGIN_SEC) return false;
+    if (record.obtained_at !== undefined && now < record.obtained_at - BACKWARD_TOLERANCE_SEC) {
+      return false;
+    }
+    return monotonicOk;
+  }
+
+  /**
+   * The monotonic guard. In-memory, per document, keyed by the access token,
+   * on `performance.now()` — which a wall-clock change does not move. It can
+   * only make a token UNUSABLE, never usable, and a deadline once set is never
+   * moved later. Skipped where there is no monotonic clock.
+   *
+   * A token first seen here (another tab got it, or the page reloaded) is
+   * anchored lazily: whatever life the record says is left, capped by the
+   * token's lifetime — `expires_at - obtained_at`, or for a 0.1.x record
+   * without `obtained_at` the access token's own `exp - iat` when readable.
+   * A token THIS document received is anchored before its POST instead (see
+   * `anchorReceivedToken`), which is the conservative end of the window.
+   */
+  private withinMonotonicDeadline(record: StoredSession, now: number): boolean {
+    const mono = monoNowMs();
+    if (mono === null) return true;
+
+    let deadline = this.monotonicDeadlines.get(record.access_token);
+    if (deadline === undefined) {
+      const lifetime =
+        record.obtained_at !== undefined
+          ? record.expires_at - record.obtained_at
+          : accessTokenLifetimeSec(record.access_token);
+      let remaining = record.expires_at - now;
+      if (lifetime !== null) remaining = Math.min(remaining, lifetime);
+      deadline = mono + Math.max(0, remaining) * 1000;
+      this.setMonotonicDeadline(record.access_token, deadline);
+    }
+    return mono < deadline - REFRESH_MARGIN_SEC * 1000;
+  }
+
+  /** The receiving document's anchor: the instant BEFORE the POST, plus `expires_in`. */
+  private anchorReceivedToken(tokens: ValidatedTokens, monoBeforePost: number | null): void {
+    if (monoBeforePost === null) return;
+    this.setMonotonicDeadline(tokens.accessToken, monoBeforePost + tokens.lifetimeSec * 1000);
+  }
+
+  /** Records a deadline, keeping the earlier one if the token already has one. */
+  private setMonotonicDeadline(token: string, deadline: number): void {
+    const existing = this.monotonicDeadlines.get(token);
+    if (existing !== undefined && existing <= deadline) return;
+    this.monotonicDeadlines.delete(token);
+    this.monotonicDeadlines.set(token, deadline);
+    while (this.monotonicDeadlines.size > MAX_MONOTONIC_DEADLINES) {
+      const oldest = this.monotonicDeadlines.keys().next();
+      if (oldest.done) break;
+      this.monotonicDeadlines.delete(oldest.value);
+    }
   }
 
   private cleanCallbackUrl(): void {
@@ -654,7 +759,6 @@ function resolveConfig(config: HesabimConfig): ResolvedConfig {
     clientId: config.clientId,
     redirectUri: config.redirectUri,
     scopes: DEFAULT_SCOPES,
-    clockSkewSec: DEFAULT_CLOCK_SKEW_SEC,
   };
 
   if (config.scopes !== undefined) {
@@ -671,6 +775,9 @@ function resolveConfig(config: HesabimConfig): ResolvedConfig {
     resolved.postLogoutRedirectUri = config.postLogoutRedirectUri;
   }
 
+  // Deprecated and without effect: no token is judged against the device
+  // clock any more. Still validated, so a configuration that was rejected
+  // before is rejected now and one that was accepted still is.
   if (config.clockSkewSec !== undefined) {
     if (
       typeof config.clockSkewSec !== 'number' ||
@@ -679,7 +786,6 @@ function resolveConfig(config: HesabimConfig): ResolvedConfig {
     ) {
       throw new Error('config.clockSkewSec must be a non-negative number of seconds');
     }
-    resolved.clockSkewSec = config.clockSkewSec;
   }
 
   if (config.scopeResolver !== undefined) {

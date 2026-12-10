@@ -87,7 +87,7 @@ await hesabim.logout(); // clears local state, then redirects to end_session
 | `redirectUri` | yes | — absolute, and **same origin as the page** |
 | `scopes` | no | `openid profile offline_access` |
 | `postLogoutRedirectUri` | no | — must also be registered with the IdP |
-| `clockSkewSec` | no | `30` |
+| `clockSkewSec` | no | **deprecated, no effect** since 0.2.0 — still accepted (and validated as a non-negative number) so existing configurations keep working |
 | `scopeResolver` | no | — see below |
 
 No endpoint path is ever configured or hardcoded: everything comes from
@@ -175,9 +175,13 @@ The stored value is one JSON envelope under
 ```jsonc
 { "v": 1, "issuer": "...", "client_id": "...",
   "access_token": "...", "refresh_token": "...", "id_token": "...",
-  "expires_at": 1893456000,          // epoch SECONDS
+  "obtained_at": 1893455400,         // epoch SECONDS, this device's clock (0.2+)
+  "expires_at": 1893456000,          // obtained_at + expires_in
   "refresh_pending": { "at": ... } } // present only during a rotation
 ```
+
+Records written by 0.1.x have no `obtained_at` and are still read; unknown
+extra fields are ignored rather than treated as damage.
 
 The key contains the issuer as well as the client id, so the same client id
 pointed at a second issuer can never carry the first one's refresh token to the
@@ -222,6 +226,47 @@ listener — ignores the marker completely and reports the session as live. A ta
 that treated another tab's in-flight rotation as a sign-out would flash through
 "logged out" once per rotation and bounce route guards on the way, and it could
 tear down a refresh that was going perfectly well.
+
+**The device clock cannot break sign-in.** The Hesabım server is the only time
+authority. A user's PC clock can be hours or days off, and it can jump while a
+page is open (NTP, the user fixing it, a laptop waking up). Since 0.2.0:
+
+- *Token validation reads no device clock.* The ID token's `exp` and `iat` must
+  be finite numbers with `exp > iat` — both on the server's clock — and are
+  never compared with this device's time. The trust assumption: the answer to
+  the SDK's own token-endpoint POST (TLS, `redirect: 'error'`, nonce-bound on
+  the code exchange) is fresh by construction. 0.1 compared them with the
+  device clock (±30 s), so a clock 30 s slow or an hour fast could not sign in
+  or refresh at all.
+- *Access-token freshness survives clock jumps.* The record stores
+  `obtained_at` (device time when the answer arrived) and
+  `expires_at = obtained_at + expires_in`. The token is handed out only when
+  `now < expires_at - 30` **and** the clock has not gone back more than 5 s
+  before `obtained_at` **and** an in-memory monotonic guard
+  (`performance.now()`, which a clock change does not move) has not run out.
+  Anything else is "refresh" — through the same lock, marker and re-read path
+  as every other rotation, so a jump costs at most one rotation and a queued
+  tab adopts the other tab's successor without a second POST.
+- *The sign-in flow is not aged by the clock.* `login()`'s sessionStorage record
+  has no client-side TTL any more: the IdP bounds a pending authorization
+  itself (a 10-minute request, a 2-minute single-use code), `state` is 256-bit
+  and single use, PKCE and the nonce bind the exchange. At most 8 pending flows
+  are kept per tab, and completing one removes the others. The trade-off: an
+  authorization URL that was built but never opened is no longer aged out in
+  the browser.
+- *`refresh_pending` is presence-only.* Its `at` is never a lease and never
+  expires by time; only the refresh lock decides whether a marker is live, so
+  no clock change can turn it into a replay.
+
+Known limits, both self-healing or inherent:
+
+1. A backward clock jump *smaller than the token's age*, followed by a page
+   reload, can hand out an access token that expired up to ~10 minutes ago
+   (the reloaded page cannot know how old it really is). The API answers 401,
+   and the next `getAccessToken()` after expiry refreshes.
+2. Without `offline_access` there is no refresh token, so a forward jump past
+   the access token's expiry ends the session locally — `isAuthenticated()`
+   becomes `false` and the user signs in again.
 
 **When Web Storage is blocked** (Safari private browsing, third-party storage
 restrictions), writes fail. The in-memory fallback covers the **token store
