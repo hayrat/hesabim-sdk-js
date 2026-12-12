@@ -6,15 +6,85 @@
  */
 
 /**
+ * Why sign-in is required. Stable, SDK-owned, machine-readable — meant for an
+ * application to pick its own wording ("your sign-in link expired", "you were
+ * signed out"), never a carrier of server text, claims or token bytes.
+ *
+ * - `no_session` — there is no stored session at all.
+ * - `invalid_callback` — the callback URL is malformed (no / several `state`,
+ *   duplicated parameters, both `code` and `error`, no `code`).
+ * - `invalid_state` — the callback's `state` matches no sign-in started in this
+ *   tab (already used, started in another tab or browser, or forged).
+ * - `invalid_token_response` — the code exchange answered with a token set
+ *   this SDK will not accept.
+ * - `refresh_rejected` — the IdP rejected the refresh token (`invalid_grant`):
+ *   the session was revoked, expired or signed out elsewhere.
+ * - `refresh_interrupted` — an earlier refresh never recorded its answer, so the
+ *   stored refresh token may already be spent and is not replayed.
+ * - `session_ended` — the session ended while this call was working, or its
+ *   access token is unusable with no refresh token to renew it.
+ * - `unknown` — constructed without a reason (application code).
+ */
+export type AuthRequiredReason =
+  | 'no_session'
+  | 'invalid_callback'
+  | 'invalid_state'
+  | 'invalid_token_response'
+  | 'refresh_rejected'
+  | 'refresh_interrupted'
+  | 'session_ended'
+  | 'unknown';
+
+/**
+ * Why the SDK could not finish right now. Same rules as `AuthRequiredReason`.
+ *
+ * - `discovery_failed` — the issuer's discovery document could not be fetched,
+ *   read or accepted.
+ * - `network_error` — the token endpoint could not be reached (this includes a
+ *   CORS block, which the page cannot tell apart from a network failure), or a
+ *   stalled refresh response arrived after its access token had already
+ *   expired (the rotated refresh token is stored, so retrying rotates cleanly).
+ * - `token_endpoint_error` — the token endpoint answered with an error status
+ *   that is not an OAuth error this SDK acts on.
+ * - `invalid_token_response` — a refresh answered with a token set this SDK
+ *   will not accept (the next call then requires sign-in).
+ * - `storage_unavailable` — Web Storage refused a write the step depends on.
+ * - `session_changed` — another sign-in replaced the session while this refresh
+ *   was being prepared or in flight, and the replacement could not answer this
+ *   call yet. The replacement is a live session (it holds a refresh token):
+ *   retry, do not send the user to sign in.
+ * - `unknown` — constructed without a reason (application code).
+ */
+export type AuthUnavailableReason =
+  | 'discovery_failed'
+  | 'network_error'
+  | 'token_endpoint_error'
+  | 'invalid_token_response'
+  | 'storage_unavailable'
+  | 'session_changed'
+  | 'unknown';
+
+export interface AuthRequiredErrorOptions extends ErrorOptions {
+  reason?: AuthRequiredReason;
+}
+
+export interface AuthUnavailableErrorOptions extends ErrorOptions {
+  reason?: AuthUnavailableReason;
+}
+
+/**
  * The user has no usable session and interactive sign-in is required.
  *
  * Throwing this always means the stored session was (or already had been)
- * discarded — the caller's remedy is `login()`.
+ * discarded — the caller's remedy is `login()`. `reason` says why.
  */
 export class AuthRequiredError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
+  readonly reason: AuthRequiredReason;
+
+  constructor(message: string, options?: AuthRequiredErrorOptions) {
+    super(message, errorOptions(options));
     this.name = 'AuthRequiredError';
+    this.reason = options?.reason ?? 'unknown';
   }
 }
 
@@ -31,10 +101,18 @@ export class AuthRequiredError extends Error {
  * token.
  */
 export class AuthUnavailableError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
+  readonly reason: AuthUnavailableReason;
+
+  constructor(message: string, options?: AuthUnavailableErrorOptions) {
+    super(message, errorOptions(options));
     this.name = 'AuthUnavailableError';
+    this.reason = options?.reason ?? 'unknown';
   }
+}
+
+/** Only `cause` goes to `Error`: `reason` is this SDK's field, not the platform's. */
+function errorOptions(options?: ErrorOptions): ErrorOptions | undefined {
+  return options && 'cause' in options ? { cause: options.cause } : undefined;
 }
 
 /**

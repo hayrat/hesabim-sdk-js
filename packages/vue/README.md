@@ -122,8 +122,11 @@ export async function api(path: string, init: RequestInit = {}): Promise<Respons
 
 `getAccessToken()` refreshes when needed and throws `AuthRequiredError` when the
 user has to sign in again, or `AuthUnavailableError` for a transient failure that
-should NOT sign the user out. See the core README for the full taxonomy, the
-token-storage decision, and the multi-tab refresh rules.
+should NOT sign the user out. Both carry a machine-readable `reason` (since
+0.2.0); the error classes and the `AuthRequiredReason` / `AuthUnavailableReason`
+types are re-exported from this package, so import them from here. See the core
+README for the full taxonomy, the token-storage decision, the device-clock rules
+and the multi-tab refresh rules.
 
 ## License
 

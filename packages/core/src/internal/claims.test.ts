@@ -1,20 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import {
   CLIENT_ID,
+  DAY_SEC,
   ISSUER,
   accessToken,
   idToken,
+  installClock,
   jwt,
   jwtWithRawPayload,
   nowSec,
+  serverNowSec,
 } from '../test-support/harness.js';
-import { decodeAccessClaims, profileFromIdToken, validateIdToken } from './claims.js';
+import {
+  accessTokenLifetimeSec,
+  decodeAccessClaims,
+  profileFromIdToken,
+  validateIdToken,
+} from './claims.js';
 
+// No clock and no skew: the options cannot carry either any more.
 const idOpts = {
   issuer: ISSUER,
   clientId: CLIENT_ID,
-  clockSkewSec: 30,
-  nowSec: nowSec(),
 };
 
 describe('decodeAccessClaims — token envelope', () => {
@@ -31,8 +38,8 @@ describe('decodeAccessClaims — token envelope', () => {
   });
 
   it('compares the token iss byte-exactly — a trailing slash IN THE TOKEN is another issuer', () => {
-    // The backend refuses to boot with a trailing-slash ISSUER_URL ("clients
-    // match the iss claim exactly"), and the Go SDK compares the claim
+    // The IdP refuses to start with a trailing-slash issuer URL (clients match
+    // the iss claim exactly), and the Go SDK compares the claim
     // verbatim. Normalizing the claim here would accept a token the reference
     // implementation rejects.
     expect(decodeAccessClaims(accessToken({ iss: `${ISSUER}/` }), ISSUER)).toBeNull();
@@ -252,27 +259,48 @@ describe('validateIdToken', () => {
     expect(validateIdToken(idToken({ azp: 42 }), idOpts)).toBeNull();
   });
 
-  it('applies the clock skew to exp', () => {
-    const now = nowSec();
-    expect(validateIdToken(idToken({ exp: now - 10 }), { ...idOpts, nowSec: now })).not.toBeNull();
-    expect(validateIdToken(idToken({ exp: now - 31 }), { ...idOpts, nowSec: now })).toBeNull();
+  it('never compares exp with the device clock — a device a day AHEAD still accepts', () => {
+    // 0.1 rejected a token whose exp (+30 s skew) the device clock had passed,
+    // so a PC clock more than an hour fast could not sign in at all.
+    const server = serverNowSec();
+    installClock((server + DAY_SEC) * 1000);
+    expect(nowSec()).toBeGreaterThan(server + 3600);
+    expect(validateIdToken(idToken({ iat: server, exp: server + 3600 }), idOpts)).not.toBeNull();
   });
 
-  it('rejects AT the skew boundary, matching golang-jwt/v5', () => {
-    const now = nowSec();
-    // exp + skew == now: expired. jwt/v5 requires now to be strictly
-    // Before(exp + leeway); accepting equality here would be a one-second
-    // parity drift between the two SDKs.
-    expect(validateIdToken(idToken({ exp: now - 30 }), { ...idOpts, nowSec: now })).toBeNull();
-    expect(validateIdToken(idToken({ exp: now - 29 }), { ...idOpts, nowSec: now })).not.toBeNull();
+  it('never compares iat with the device clock — a device a day BEHIND still accepts', () => {
+    // 0.1 rejected an iat more than 30 s "in the future", so a PC clock half a
+    // minute slow could not sign in.
+    const server = serverNowSec();
+    installClock((server - DAY_SEC) * 1000);
+    expect(nowSec()).toBeLessThan(server - 30);
+    expect(validateIdToken(idToken({ iat: server, exp: server + 3600 }), idOpts)).not.toBeNull();
   });
 
-  it('requires an iat that is not in the future beyond the skew', () => {
-    const now = nowSec();
-    expect(validateIdToken(idToken({ iat: now + 10 }), { ...idOpts, nowSec: now })).not.toBeNull();
-    expect(validateIdToken(idToken({ iat: now + 31 }), { ...idOpts, nowSec: now })).toBeNull();
+  it('still requires exp and iat to be present and numeric', () => {
     expect(validateIdToken(idToken({ iat: undefined }), idOpts)).toBeNull();
     expect(validateIdToken(idToken({ exp: undefined }), idOpts)).toBeNull();
+    expect(validateIdToken(idToken({ iat: '1700000000' }), idOpts)).toBeNull();
+    expect(validateIdToken(idToken({ exp: '1700003600' }), idOpts)).toBeNull();
+    expect(validateIdToken(idToken({ exp: null }), idOpts)).toBeNull();
+    expect(validateIdToken(idToken({ iat: true }), idOpts)).toBeNull();
+  });
+
+  it('requires exp to come after iat, both on the server clock', () => {
+    const server = serverNowSec();
+    expect(validateIdToken(idToken({ iat: server, exp: server + 1 }), idOpts)).not.toBeNull();
+    expect(validateIdToken(idToken({ iat: server, exp: server }), idOpts)).toBeNull();
+    expect(validateIdToken(idToken({ iat: server, exp: server - 1 }), idOpts)).toBeNull();
+  });
+
+  it('refuses an exp or iat that does not survive as a finite number', () => {
+    const raw = (exp: string, iat: string): string =>
+      jwtWithRawPayload(
+        `{"iss":"${ISSUER}","sub":"user-1","aud":"${CLIENT_ID}","exp":${exp},"iat":${iat}}`,
+      );
+    expect(validateIdToken(raw('1700003600', '1700000000'), idOpts)).not.toBeNull();
+    expect(validateIdToken(raw('1e400', '1700000000'), idOpts)).toBeNull();
+    expect(validateIdToken(raw('1700003600', '-1e400'), idOpts)).toBeNull();
   });
 
   it('requires a subject', () => {
@@ -293,6 +321,21 @@ describe('validateIdToken', () => {
 
   it('drops profile fields that are not non-empty strings', () => {
     expect(validateIdToken(idToken({ name: '', gender: 7 }), idOpts)).toEqual({ sub: 'user-1' });
+  });
+});
+
+describe('accessTokenLifetimeSec', () => {
+  it('reads exp - iat off the server clock, whatever the device clock says', () => {
+    installClock(0);
+    const server = serverNowSec();
+    expect(accessTokenLifetimeSec(accessToken({ iat: server, exp: server + 600 }))).toBe(600);
+  });
+
+  it('is null when the lifetime is missing, non-numeric or not positive', () => {
+    expect(accessTokenLifetimeSec(accessToken({ iat: undefined }))).toBeNull();
+    expect(accessTokenLifetimeSec(accessToken({ exp: '600' }))).toBeNull();
+    expect(accessTokenLifetimeSec(accessToken({ iat: 100, exp: 100 }))).toBeNull();
+    expect(accessTokenLifetimeSec('not-a-token')).toBeNull();
   });
 });
 

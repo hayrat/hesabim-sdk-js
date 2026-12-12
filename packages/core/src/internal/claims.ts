@@ -60,10 +60,10 @@ export function decodeAccessClaims(token: unknown, issuer: string): AccessClaims
   const payload = parts.payload;
 
   // Byte-exact on the TOKEN's side; only the configured value is normalized.
-  // The backend refuses to boot with a trailing-slash ISSUER_URL ("clients
-  // match the iss claim exactly", cmd/public validateIssuer), and the Go SDK
-  // compares the claim verbatim — normalizing the claim here would accept an
-  // iss the reference implementation rejects.
+  // The IdP refuses to start with a trailing-slash issuer URL (clients match
+  // the iss claim exactly), and the Go SDK compares the claim verbatim —
+  // normalizing the claim here would accept an iss the reference
+  // implementation rejects.
   if (payload['iss'] !== normalizeIssuer(issuer)) return null;
   if (!isSingleAudience(payload['aud'])) return null;
   if (!isNonEmptyString(payload['sub'])) return null;
@@ -179,11 +179,29 @@ export function isValidScopeTarget(value: unknown): value is HayratScope {
   );
 }
 
+/**
+ * The access token's own lifetime, `exp - iat`, in seconds — or null when the
+ * token does not carry a readable, positive one.
+ *
+ * Kept apart from `decodeAccessClaims` on purpose: that decoder is the narrow
+ * UX contract and does not look at time at all. This reads the two numbers
+ * only to CAP how long a stored record written by an older SDK (one without
+ * `obtained_at`) may be handed out; both values come from the same server
+ * clock, so their difference means something even when the device clock does
+ * not.
+ */
+export function accessTokenLifetimeSec(token: unknown): number | null {
+  const parts = parseJwt(token);
+  if (!parts) return null;
+  const exp = numberValue(parts.payload['exp']);
+  const iat = numberValue(parts.payload['iat']);
+  if (exp === null || iat === null || exp <= iat) return null;
+  return exp - iat;
+}
+
 export interface IdTokenValidationOptions {
   issuer: string;
   clientId: string;
-  clockSkewSec: number;
-  nowSec: number;
   /**
    * The nonce bound to this authorization request. Pass it for a code exchange;
    * OMIT it on refresh — a refreshed ID token deliberately carries no nonce
@@ -199,6 +217,16 @@ export interface IdTokenValidationOptions {
  * verified either — without a signature it binds nothing an attacker who can
  * substitute the ID token could not also substitute, and any XSS that can reach
  * one token can reach both.
+ *
+ * No DEVICE CLOCK either. `exp` and `iat` are checked for shape only — both
+ * finite numbers, `exp > iat` — and never against this device's time. The
+ * device clock can be days off, and comparing a server-minted instant with it
+ * turned a wrong PC clock into "sign-in could not be completed". Freshness is
+ * not lost by this: the only token this function is ever given is the answer
+ * to the SDK's OWN token-endpoint POST (TLS, `redirect: 'error'`, and on the
+ * code exchange bound to this flow's nonce), which is fresh by construction.
+ * The options deliberately have no `now` and no skew, so no caller can bring
+ * the clock back.
  */
 export function validateIdToken(
   token: unknown,
@@ -220,15 +248,14 @@ export function validateIdToken(
     if (typeof azp !== 'string' || azp !== opts.clientId) return null;
   }
 
+  // Structural only: both present, both finite, and a token that expires
+  // after it was issued. Both values come from the server's clock, so the
+  // comparison between them is meaningful; neither is compared with ours.
   const exp = numberValue(payload['exp']);
   if (exp === null) return null;
-  // >= — expired AT the boundary instant, matching golang-jwt/v5, which
-  // requires now to be strictly Before(exp + leeway).
-  if (opts.nowSec >= exp + opts.clockSkewSec) return null;
-
   const iat = numberValue(payload['iat']);
   if (iat === null) return null;
-  if (iat > opts.nowSec + opts.clockSkewSec) return null;
+  if (exp <= iat) return null;
 
   const sub = payload['sub'];
   if (!isNonEmptyString(sub)) return null;

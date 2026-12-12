@@ -304,8 +304,11 @@ await hesabim.login({ returnTo: '/raporlar?sayfa=2' })
 
 - `returnTo` yalnızca **aynı origin'deki** bir yol olabilir; başka origin,
   `javascript:` vb. sessizce yok sayılır (açık yönlendirme koruması).
-- `login()` yalnızca keşif belgesi alınamazsa reddeder (`AuthUnavailableError`)
-  → "Giriş servisine ulaşılamıyor, tekrar dene" göster.
+- `login()` keşif belgesi alınamazsa (`discovery_failed`) ya da tarayıcı
+  `sessionStorage`'a yazamıyorsa (`storage_unavailable`)
+  `AuthUnavailableError` ile reddeder — `reason`'a göre "Giriş servisine
+  ulaşılamıyor, tekrar dene" ya da "Tarayıcı ayarların girişe izin vermiyor"
+  göster (§5.4).
 
 Giriş butonu: genelde `returnTo: location.pathname + location.search`.
 
@@ -401,6 +404,26 @@ Callback sayfasını yenilemek kodu ikinci kez harcamaya çalışır ve
 `AuthRequiredError` verir — bu normaldir; kullanıcıyı `login()`'e yönlendir.
 Kod 2 dakika geçerli ve tek kullanımlıktır.
 
+**Neden başarısız oldu? (SDK 0.2.0+):** `AuthRequiredError` ve
+`AuthUnavailableError` sabit, makinece okunur bir `reason` taşır — kullanıcıya
+doğru mesajı göstermek için mesaj metnini AYRIŞTIRMA, `reason`'a bak:
+
+| `reason` | Sınıf | Anlamı | Kullanıcıya |
+|---|---|---|---|
+| `invalid_state` | `AuthRequiredError` | `state` bu sekmede bekleyen bir girişle eşleşmiyor (callback yenilendi, başka sekmede başlatıldı) | "Bu giriş bağlantısı kullanılmış, tekrar giriş yap" |
+| `invalid_callback` | `AuthRequiredError` | Callback URL'i bozuk (state/code yok ya da çift) | "Tekrar dene" |
+| `invalid_token_response` | ikisi de | Token cevabı SDK'nın kabul etmediği biçimde | "Giriş tamamlanamadı, tekrar dene" |
+| `refresh_rejected` | `AuthRequiredError` | Oturum IdP'de kapatılmış / süresi dolmuş | "Oturumun sona erdi, tekrar giriş yap" |
+| `refresh_interrupted`, `session_ended`, `no_session` | `AuthRequiredError` | Yenilenecek geçerli oturum yok | `login()` |
+| `network_error`, `discovery_failed`, `token_endpoint_error` | `AuthUnavailableError` | Ağ / IdP geçici sorunu | "Bağlantı sorunu, tekrar dene" |
+| `storage_unavailable` | `AuthUnavailableError` | Tarayıcı depolamaya yazmıyor (gizli mod, engel) | "Tarayıcı ayarların girişe izin vermiyor" |
+| `session_changed` | `AuthUnavailableError` | Yenileme hazırlanırken ya da yoldayken başka bir giriş oturumu değiştirdi; yeni oturum canlı (kendini yenileyebilir) | Tekrar dene — girişe YÖNLENDİRME |
+| `unknown` | ikisi de | Hata `reason` verilmeden oluşturuldu (uygulama kodu) | Genel hata / tekrar dene |
+
+Tipler `AuthRequiredReason` / `AuthUnavailableReason` olarak hem core'dan hem
+`@hayrat/hesabim-vue`'dan export edilir. `reason` asla sunucu metni, claim ya da
+token baytı taşımaz. `CallbackError.code` aynen kalır.
+
 ### 5.5 API çağrıları — token ekleyen sarmalayıcı
 
 Her API çağrısından **hemen önce** `getAccessToken()` çağır. Süresi dolmak
@@ -480,6 +503,10 @@ alırsan, ağdaki her titremede tüm kullanıcılar giriş ekranına atılır.
   sayıp tüm oturum ailesini iptal ederdi. Bu durumda **sonraki**
   `getAccessToken()` oturumu temizler ve `AuthRequiredError` fırlatır: kullanıcı
   bir kez yeniden giriş yapar (IdP oturumu açıksa bu sessiz bir yönlendirmedir).
+  (İstisna: yanıt geciktiği için dönen access token süresi dolmuşsa ama yeni
+  refresh token güvenle saklandıysa — `network_error` — ya da araya başka bir
+  giriş girdiyse — `session_changed` — sonraki `getAccessToken()` oturumu
+  silmeden yeni token ile devam eder.)
 
 Yani "tekrar dene" butonu her durumda doğru tepkidir; ikinci denemede
 `AuthRequiredError` gelirse normal `login()` yoluna düşer.
@@ -820,6 +847,41 @@ sekmeler arası kilitle önler — **refresh'i elle yapmaya çalışma.**
 IdP tarafında çıkış yapıldığında uygulamaya bildirim gitmez: refresh token
 anında ölür, elindeki access token en fazla 10 dk daha geçerli kalır.
 
+**Cihaz saati (SDK 0.2.0+):** Zaman otoritesi yalnız Hesabım sunucusudur.
+Kullanıcının bilgisayar saati saatlerce/günlerce yanlış olsa ya da sayfa açıkken
+değişse de (NTP düzeltmesi, kullanıcının saati ayarlaması, uykudan uyanma) giriş,
+refresh ve süren oturum bozulmaz:
+
+- ID token'ın `exp`/`iat`'i cihaz saatiyle KARŞILAŞTIRILMAZ; yalnız biçimi
+  denetlenir (sonlu sayı, `exp > iat`). Gerekçe: token'ı SDK kendi POST'uyla,
+  TLS üzerinden, nonce'a bağlı olarak aldı — tanım gereği tazedir.
+- Access token'ın tazeliği kayıttaki `obtained_at` + `expires_at` (cihaz saati)
+  ve sayfa içi monoton bir saatle (`performance.now()`) izlenir. Saat ileri ya
+  da geri sıçrarsa SDK token'ı bir kez sessizce yeniler — her zamanki kilit ve
+  marker yolundan, sekmeler arasında tek POST ile.
+- Giriş akışı kaydı (`state`/`nonce`/PKCE) saate göre eskitilmez; bekleyen
+  girişi IdP kendisi sınırlar (istek 10 dk, kod 2 dk ve tek kullanımlık).
+- `clockSkewSec` ayarı artık **etkisizdir** (kabul edilir, bir şey yapmaz);
+  konfigürasyondan silebilirsin.
+
+Bilinen üç sınır: (1) token yaşından küçük bir geri sıçramanın ardından sayfa
+yenilenirse (ya da oturumu sıçramadan sonra ilk kez okuyan yeni bir sekmede —
+monoton saat yalnız token'ı sıçramadan önce görmüş sayfayı korur) süresi dolmuş
+bir access token en fazla kendi ömrü boyunca (10 dk'dan az, cihaz saati
+`expires_at`'e ulaşana kadar) verilebilir — API 401 döner. 401 tek başına
+yenileme başlatmaz: SDK, token'ın yerel süresi (cihaz saati ya da monoton saat)
+dolduğunda yeniler ve durum kendiliğinden düzelir; (2) `offline_access` yoksa
+saatin ileri sıçraması oturumu yerelde bitirir (`isAuthenticated()` false) —
+yenileyecek token yoktur. Geri sıçrama, token'ı sıçramadan önce görmüş bir
+sayfada oturumu bitirmez (monoton saat gerçek süresi dolana kadar sunar, sonra
+bitirir); oturumu token yaşından büyük bir geri sıçramadan *sonra* ilk kez
+okuyan yeni bir sayfa/sekme ise token'ın yaşını bilemeyeceği için oturumu
+yerelde bitirir (daha küçük bir geri sıçrama sonrası yenilemede en fazla kendi
+ömrü kadar sunulup biter, bkz. 1); (3) `performance.now()`'ı durduran bir
+işletim sistemi uykusu tam token POST'u sırasında yaşanır ve gecikmiş yanıt
+yine de dönerse monoton kontrol bunu göremez — API 401 döner, yerel süre
+dolunca SDK yeniler.
+
 ### 8.3 Kesinlikle olmayanlar (tasarım kararı)
 
 - `/userinfo` ucu yok.
@@ -884,6 +946,9 @@ aramaya kalkma. Çözüm koda değil **kayda** dokunmaktır.
 - Token'ı loglama, hata izleyiciye (Sentry vb.) gönderme, URL'e koyma.
 - SDK tarayıcıda imza doğrulamaz (token'ı kendisi TLS üzerinden aldı); bu
   yüzden **backend doğrulaması zorunludur** (§6).
+- SDK token'ları cihaz saatiyle yargılamaz (§8.2). Backend'in `exp`
+  doğrulaması ise sunucu saatiyle yapılır ve vazgeçilmezdir — süresi geçmiş bir
+  token'ı yalnız backend güvenle reddedebilir.
 - `can()` / `getUser()` görünüm içindir; güvenlik sınırı backend'dir.
 
 ---
@@ -962,6 +1027,7 @@ aramaya kalkma. Çözüm koda değil **kayda** dokunmaktır.
 | Ağ titremesinde herkes login'e atılıyor | `AuthUnavailableError` da `AuthRequiredError` gibi ele alınmış |
 | Kullanıcılar rastgele çıkıyor | Refresh elle yapılmış / iki client örneği farklı ayarla — SDK'nın kilidi devre dışı |
 | Çıkıştan sonra uygulamaya dönmüyor | `postLogoutRedirectUri` kayıtlı değil |
+| Saati yanlış bilgisayarda "giriş tamamlanamadı" / sık sık yeniden giriş | SDK 0.1.0 kullanılıyor (ID token'ı cihaz saatiyle karşılaştırıyordu) — `@hayrat/hesabim-core` ve `@hayrat/hesabim-vue`'yu **0.2.0**'a yükselt (§8.2) |
 | `login()` hemen `AuthUnavailableError` | Tarayıcı `sessionStorage`'a yazmıyor (gizli mod kısıtı, depolama engeli) — giriş akışı bu tarayıcıda tamamlanamaz |
 | `can('moderator')` false | Kapsamlı rol proje geneli değildir — hedef ver |
 | Token'da e-posta/telefon yok | Yok ve gelmeyecek (§8.3) |

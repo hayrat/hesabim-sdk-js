@@ -70,7 +70,38 @@ export function navigateTo(url: string): Promise<never> {
   return new Promise<never>(() => {});
 }
 
-/** Current wall clock in whole seconds — the unit every timestamp here uses. */
+/**
+ * Current DEVICE wall clock in whole seconds — the unit every stored timestamp
+ * uses.
+ *
+ * The device clock is never trusted to judge a token the server minted: it can
+ * be hours or days off, and it can jump while a page is open (NTP correction,
+ * a user fixing it, a VM resuming). It is only ever compared with values THIS
+ * device wrote on the same clock (`expires_at`, `obtained_at`), and the
+ * monotonic guard in the client covers the jumps that comparison cannot see.
+ */
 export function nowSec(): number {
   return Math.floor(Date.now() / 1000);
+}
+
+/**
+ * A monotonic clock for this document, in milliseconds, or null when the
+ * environment has none.
+ *
+ * `performance.now()` does not move when the wall clock is set, so an
+ * interval measured on it survives a clock change. It is per document and
+ * starts at that document's load, so it can only ever compare instants seen
+ * by the same document — never values from storage.
+ */
+export function monoNowMs(): number | null {
+  try {
+    const perf = globalThis.performance;
+    if (perf && typeof perf.now === 'function') {
+      const value = perf.now();
+      if (typeof value === 'number' && Number.isFinite(value)) return value;
+    }
+  } catch {
+    /* no monotonic clock: the guard that uses it is skipped */
+  }
+  return null;
 }

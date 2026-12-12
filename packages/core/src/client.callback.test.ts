@@ -134,12 +134,18 @@ describe('handleCallback — state comes first', () => {
     await expect(client().handleCallback()).rejects.toBeInstanceOf(AuthRequiredError);
   });
 
-  it('refuses a state whose flow has expired', async () => {
+  it('does not age a flow by the device clock: one stamped 16 minutes ago still completes', async () => {
+    // 0.1 refused this as "expired" (a 15-minute TTL on the device clock), so a
+    // clock change between login() and the callback killed the sign-in. The IdP
+    // bounds the pending authorization server-side (10-minute request, 2-minute
+    // single-use code); an expired one comes back as a CallbackError from the
+    // token endpoint, not as a client-side guess.
     const flow = seedFlow({ created_at: nowSec() - 16 * 60 });
-    installFetch();
+    installFetch({ token: () => jsonResponse(tokenResponse({ id_token: idToken({ nonce: flow.nonce }) })) });
     setUrl(`/callback?code=abc&state=${flow.state}`);
 
-    await expect(client().handleCallback()).rejects.toBeInstanceOf(AuthRequiredError);
+    await expect(client().handleCallback()).resolves.toEqual({});
+    expect(flowExists(flow.state)).toBe(false);
   });
 
   it('does NOT let an unbound error parameter tear down a pending sign-in', async () => {

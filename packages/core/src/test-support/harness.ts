@@ -22,9 +22,60 @@ export const DISCOVERY_DOCUMENT: Record<string, unknown> = {
   jwks_uri: `${ISSUER}/oauth/jwks`,
 };
 
+/**
+ * The DEVICE clock in whole seconds — what the SDK reads. `installClock()`
+ * moves it; stored-record fixtures (`expires_at`, `obtained_at`) are written on it.
+ */
 export function nowSec(): number {
   return Math.floor(Date.now() / 1000);
 }
+
+/**
+ * The real time, captured before any test can stub `Date.now`. Token fixtures
+ * are minted on THIS — the server's clock — so a test that moves the device
+ * clock does not move the `iat`/`exp` of the tokens the "server" hands out.
+ */
+const realDateNow = Date.now.bind(Date);
+
+/** The SERVER clock in whole seconds: independent of the device clock. */
+export function serverNowSec(): number {
+  return Math.floor(realDateNow() / 1000);
+}
+
+export interface TestClock {
+  /** Moves the device clock AND the monotonic clock: ordinary elapsed time. */
+  advance(seconds: number): void;
+  /** Moves only the device clock: a wall-clock change (NTP, a user, a VM). */
+  jump(seconds: number): void;
+  /** Moves only the monotonic clock. */
+  advanceMonotonic(seconds: number): void;
+}
+
+/**
+ * Takes control of `Date.now` (the device wall clock) and `performance.now`
+ * (the document's monotonic clock), independently. Restored after each test by
+ * `restoreMocks`. Timers are NOT faked, so promise-based tests keep working.
+ */
+export function installClock(startMs: number = realDateNow()): TestClock {
+  let deviceMs = startMs;
+  let monoMs = 1_000_000;
+  vi.spyOn(Date, 'now').mockImplementation(() => deviceMs);
+  vi.spyOn(performance, 'now').mockImplementation(() => monoMs);
+  return {
+    advance(seconds) {
+      deviceMs += seconds * 1000;
+      monoMs += seconds * 1000;
+    },
+    jump(seconds) {
+      deviceMs += seconds * 1000;
+    },
+    advanceMonotonic(seconds) {
+      monoMs += seconds * 1000;
+    },
+  };
+}
+
+export const DAY_SEC = 24 * 60 * 60;
 
 /** base64url, written independently of the SDK's own encoder. */
 function b64url(text: string): string {
@@ -58,8 +109,16 @@ export interface Grant {
   scopes: Array<{ type: string; id: number }>;
 }
 
+let jtiCounter = 0;
+
+/**
+ * An access token as the server mints it. Every call carries a fresh `jti`, as
+ * every real token does: two tokens minted in the same second are still two
+ * different strings, which is what the SDK's per-token bookkeeping keys on.
+ */
 export function accessToken(overrides: Record<string, unknown> = {}): string {
-  const iat = nowSec();
+  const iat = serverNowSec();
+  jtiCounter += 1;
   return jwt({
     iss: ISSUER,
     sub: 'user-1',
@@ -67,7 +126,7 @@ export function accessToken(overrides: Record<string, unknown> = {}): string {
     exp: iat + 600,
     iat,
     nbf: iat,
-    jti: 'jti-1',
+    jti: `jti-${jtiCounter}`,
     client_id: CLIENT_ID,
     sid: 'sid-1',
     amr: ['otp'],
@@ -78,7 +137,7 @@ export function accessToken(overrides: Record<string, unknown> = {}): string {
 }
 
 export function idToken(overrides: Record<string, unknown> = {}): string {
-  const iat = nowSec();
+  const iat = serverNowSec();
   return jwt({
     iss: ISSUER,
     sub: 'user-1',
@@ -103,10 +162,16 @@ export interface StoredRecord {
   refresh_token?: string;
   id_token: string;
   expires_at: number;
+  obtained_at?: number;
   refresh_pending?: { at: number };
 }
 
+/**
+ * A record as 0.2 writes it: `obtained_at` set, ten minutes of life. Pass
+ * `obtained_at: undefined` for a record as 0.1.x wrote it.
+ */
 export function storedRecord(overrides: Partial<StoredRecord> = {}): StoredRecord {
+  const expiresAt = overrides.expires_at ?? nowSec() + 600;
   return {
     v: 1,
     issuer: ISSUER,
@@ -114,7 +179,9 @@ export function storedRecord(overrides: Partial<StoredRecord> = {}): StoredRecor
     access_token: accessToken(),
     refresh_token: 'refresh-1',
     id_token: idToken(),
-    expires_at: nowSec() + 600,
+    expires_at: expiresAt,
+    // Ten minutes before expiry, like a token the server minted for 600 s.
+    obtained_at: expiresAt - 600,
     ...overrides,
   };
 }

@@ -1,9 +1,9 @@
 import { AuthRequiredError, AuthUnavailableError, CallbackError } from './errors.js';
 import type { HayratScope, HesabimClient, HesabimConfig, HesabimUser } from './types.js';
-import { decodeAccessClaims, profileFromIdToken } from './internal/claims.js';
+import { accessTokenLifetimeSec, decodeAccessClaims, profileFromIdToken } from './internal/claims.js';
 import type { Discovery } from './internal/discovery.js';
 import { fetchDiscovery } from './internal/discovery.js';
-import { getWebLocks, hasBrowserGlobals, navigateTo, nowSec } from './internal/env.js';
+import { getWebLocks, hasBrowserGlobals, monoNowMs, navigateTo, nowSec } from './internal/env.js';
 import { readCappedJsonObject } from './internal/http.js';
 import { codeChallengeS256, randomToken } from './internal/pkce.js';
 import type { ScopeResolver } from './internal/scope.js';
@@ -17,7 +17,6 @@ import { oauthErrorCode, validateTokenResponse } from './internal/tokenResponse.
 import { normalizeIssuer, parseAbsoluteUrl, parseIssuerUrl, sanitizeReturnTo } from './internal/url.js';
 
 const DEFAULT_SCOPES = 'openid profile offline_access';
-const DEFAULT_CLOCK_SKEW_SEC = 30;
 
 /**
  * How long before expiry an access token stops being handed out. A token that
@@ -25,6 +24,19 @@ const DEFAULT_CLOCK_SKEW_SEC = 30;
  * understand; refreshing 30 seconds early costs nothing.
  */
 const REFRESH_MARGIN_SEC = 30;
+
+/**
+ * How far the device clock may read BEFORE a record's `obtained_at` before the
+ * record counts as "the clock went backwards". Small corrections (NTP slew, a
+ * VM's jitter) must not cost a refresh token rotation.
+ */
+const BACKWARD_TOLERANCE_SEC = 5;
+
+/**
+ * How many access tokens the monotonic guard remembers. Only the current one
+ * matters; the bound just keeps the map from growing for the life of the page.
+ */
+const MAX_MONOTONIC_DEADLINES = 4;
 
 /** The parameters `handleCallback` strips out of the address bar when it is done. */
 const CALLBACK_PARAMS = [
@@ -43,7 +55,6 @@ interface ResolvedConfig {
   redirectUri: string;
   scopes: string;
   postLogoutRedirectUri?: string;
-  clockSkewSec: number;
   scopeResolver?: ScopeResolver;
 }
 
@@ -75,6 +86,12 @@ class Client implements HesabimClient {
   private discoveryAttempt: Promise<Discovery> | null = null;
   /** The tab-local single-flight used where Web Locks are unavailable. */
   private localRefresh: Promise<string> | null = null;
+  /**
+   * The monotonic guard: access token → the `performance.now()` instant at
+   * which it stops being usable in THIS document. Bounded, oldest entry
+   * dropped first. See `isUsableAccessToken`.
+   */
+  private readonly monotonicDeadlines = new Map<string, number>();
 
   constructor(config: HesabimConfig) {
     this.cfg = resolveConfig(config);
@@ -119,6 +136,7 @@ class Client implements HesabimClient {
       state,
       nonce,
       code_verifier: verifier,
+      // Informational only: nothing compares it with the clock.
       created_at: nowSec(),
     };
     const returnTo = sanitizeReturnTo(opts?.returnTo, window.location.origin);
@@ -126,7 +144,9 @@ class Client implements HesabimClient {
     if (!this.transient.save(flow)) {
       // Without sessionStorage the callback cannot find this flow, so the
       // round trip through the IdP would end in a guaranteed failure.
-      throw new AuthUnavailableError('this browser will not store the sign-in flow (sessionStorage)');
+      throw new AuthUnavailableError('this browser will not store the sign-in flow (sessionStorage)', {
+        reason: 'storage_unavailable',
+      });
     }
 
     const url = new URL(discovery.authorizationEndpoint);
@@ -159,18 +179,22 @@ class Client implements HesabimClient {
     if (states.length !== 1) {
       throw new AuthRequiredError(
         'the callback URL does not carry exactly one state parameter',
+        { reason: 'invalid_callback' },
       );
     }
     const state = states[0] as string;
     if (state.length === 0) {
-      throw new AuthRequiredError('the callback URL carries an empty state parameter');
+      throw new AuthRequiredError('the callback URL carries an empty state parameter', {
+        reason: 'invalid_callback',
+      });
     }
 
     // (2) find and CONSUME the flow this state belongs to
     const flow = this.transient.consume(state);
     if (!flow) {
       throw new AuthRequiredError(
-        'the callback state does not match a sign-in started in this browser, or it expired',
+        'the callback state does not match a pending sign-in started in this tab',
+        { reason: 'invalid_state' },
       );
     }
 
@@ -178,10 +202,14 @@ class Client implements HesabimClient {
       const errors = params.getAll('error');
       const codes = params.getAll('code');
       if (errors.length > 1 || codes.length > 1) {
-        throw new AuthRequiredError('the callback URL carries duplicate parameters');
+        throw new AuthRequiredError('the callback URL carries duplicate parameters', {
+          reason: 'invalid_callback',
+        });
       }
       if (errors.length === 1 && codes.length === 1) {
-        throw new AuthRequiredError('the callback URL carries both a code and an error');
+        throw new AuthRequiredError('the callback URL carries both a code and an error', {
+          reason: 'invalid_callback',
+        });
       }
 
       // (3) only now is the server's error honoured
@@ -192,11 +220,16 @@ class Client implements HesabimClient {
       // (4) and only now is a code required
       const code = codes[0];
       if (code === undefined || code.length === 0) {
-        throw new AuthRequiredError('the callback URL carries no authorization code');
+        throw new AuthRequiredError('the callback URL carries no authorization code', {
+          reason: 'invalid_callback',
+        });
       }
 
-      const tokens = await this.exchangeCode(code, flow);
-      this.store.write(this.recordFrom(tokens));
+      const { tokens, expired } = await this.exchangeCode(code, flow);
+      this.store.write(this.recordFrom(tokens, expired));
+      // Only now that a sign-in actually succeeded do the tab's other pending
+      // flows go away — a failed callback leaves concurrent attempts alone.
+      this.transient.clearAll();
 
       return flow.return_to === undefined ? {} : { returnTo: flow.return_to };
     } finally {
@@ -240,7 +273,7 @@ class Client implements HesabimClient {
   async getAccessToken(): Promise<string> {
     const record = this.store.read();
     if (!record) {
-      throw new AuthRequiredError('there is no stored session');
+      throw new AuthRequiredError('there is no stored session', { reason: 'no_session' });
     }
     // A `refresh_pending` marker is NOT read here. It means "some tab is
     // rotating", and only the holder of the refresh lock can tell that apart
@@ -365,20 +398,24 @@ class Client implements HesabimClient {
     // done the whole rotation already.
     const record = this.store.read();
     if (!record) {
-      throw new AuthRequiredError('there is no stored session to refresh');
+      throw new AuthRequiredError('there is no stored session to refresh', { reason: 'no_session' });
     }
     if (record.refresh_pending) {
       // Lock half of the marker rule. Nobody can be mid-POST while this lock is
       // held, so a marker here belongs to an attempt that never finished.
       this.store.clear();
-      throw new AuthRequiredError('a previous refresh never completed; sign in again');
+      throw new AuthRequiredError('a previous refresh never completed; sign in again', {
+        reason: 'refresh_interrupted',
+      });
     }
     if (this.isUsableAccessToken(record)) return record.access_token;
 
     const refreshToken = record.refresh_token;
     if (refreshToken === undefined) {
       this.store.clear();
-      throw new AuthRequiredError('the access token is unusable and there is no refresh token');
+      throw new AuthRequiredError('the access token is unusable and there is no refresh token', {
+        reason: 'session_ended',
+      });
     }
 
     // Discovery BEFORE the marker: a discovery failure must not leave one
@@ -393,19 +430,22 @@ class Client implements HesabimClient {
     // replaced.
     const current = this.store.read();
     if (!current) {
-      throw new AuthRequiredError('the session was signed out while the refresh was being prepared');
+      throw new AuthRequiredError('the session was signed out while the refresh was being prepared', {
+        reason: 'session_ended',
+      });
     }
     if (current.refresh_pending) {
       // Same verdict as above: nobody can be mid-POST while this lock is held.
       this.store.clear();
-      throw new AuthRequiredError('a previous refresh never completed; sign in again');
+      throw new AuthRequiredError('a previous refresh never completed; sign in again', {
+        reason: 'refresh_interrupted',
+      });
     }
     if (current.refresh_token !== refreshToken) {
-      // The session this call set out to rotate is gone. If its replacement is
-      // live, that answers the caller; rotating a token this path never read
-      // synchronously is exactly the clobbering this guard exists to prevent.
-      if (this.isUsableAccessToken(current)) return current.access_token;
-      throw new AuthUnavailableError('the stored session changed while the refresh was being prepared');
+      // The session this call set out to rotate is gone. Rotating a token this
+      // path never read synchronously is exactly the clobbering this guard
+      // exists to prevent, so the replacement answers instead.
+      return this.answerFromReplacement(current, 'being prepared');
     }
 
     const body = new URLSearchParams();
@@ -413,6 +453,9 @@ class Client implements HesabimClient {
     body.set('refresh_token', refreshToken);
     body.set('client_id', this.cfg.clientId);
 
+    // `at` is presence-only: never a lease, never expired by time. Whether
+    // the marker is live or abandoned is decided by the refresh lock alone,
+    // so no clock change can turn it into a replay.
     const marked: StoredSession = { ...current, refresh_pending: { at: nowSec() } };
 
     // Written BEFORE the POST, and the POST does not happen unless this
@@ -420,8 +463,10 @@ class Client implements HesabimClient {
     // a reload of this page — may present this refresh token again.
     this.armRefreshMarker(marked);
 
+    const monoBeforePost = monoNowMs();
     const response = await this.postForm(discovery.tokenEndpoint, body);
     const payload = await this.readJsonSafely(response);
+    const obtainedAt = nowSec();
 
     // The POST is an interleaving point too, and neither logout() nor
     // handleCallback() takes the refresh lock. If the record this call marked
@@ -431,10 +476,13 @@ class Client implements HesabimClient {
     // the newer one. Re-read synchronously and discard the stale answer.
     const after = this.store.read();
     if (!after || !after.refresh_pending || after.refresh_token !== refreshToken) {
-      if (after && after.refresh_token !== refreshToken && this.isUsableAccessToken(after)) {
-        return after.access_token;
+      if (after && after.refresh_token !== refreshToken) {
+        // REPLACED by another session (a sign-in completed elsewhere).
+        return this.answerFromReplacement(after, 'in flight');
       }
-      throw new AuthRequiredError('the session ended while its refresh was in flight');
+      throw new AuthRequiredError('the session ended while its refresh was in flight', {
+        reason: 'session_ended',
+      });
     }
 
     if (!response.ok) {
@@ -445,18 +493,20 @@ class Client implements HesabimClient {
         // alone, because the backend deliberately answers `server_error` when
         // it is having an outage precisely so clients keep their tokens.
         this.store.clear();
-        throw new AuthRequiredError('the refresh token was rejected; sign in again');
+        throw new AuthRequiredError('the refresh token was rejected; sign in again', {
+          reason: 'refresh_rejected',
+        });
       }
       throw new AuthUnavailableError(
         `the token endpoint answered the refresh with status ${response.status}`,
+        { reason: 'token_endpoint_error' },
       );
     }
 
     const tokens = validateTokenResponse(payload, {
       issuer: this.cfg.issuer,
       clientId: this.cfg.clientId,
-      clockSkewSec: this.cfg.clockSkewSec,
-      nowSec: nowSec(),
+      obtainedAt,
       requireRefreshToken: true,
       // No nonce on refresh: a refreshed ID token deliberately carries none
       // (OIDC Core 12.2). The nonce is checked in the code exchange only.
@@ -467,12 +517,53 @@ class Client implements HesabimClient {
       // than a replay.
       throw new AuthUnavailableError(
         'the token endpoint returned a refresh response this SDK will not accept',
+        { reason: 'invalid_token_response' },
       );
     }
 
+    // Anchored BEFORE the write: the write notifies subscribers, whose
+    // isAuthenticated() would otherwise anchor this token lazily, later.
+    const deadline = this.anchorReceivedToken(tokens, monoBeforePost);
+    const monoAfterPost = monoNowMs();
+    const expired = deadline !== null && monoAfterPost !== null && monoAfterPost >= deadline;
     // One write: the new token set lands and the marker disappears together.
-    this.store.write(this.recordFrom(tokens));
+    // If the POST stalled past the token's own lifetime, stamp `expires_at` at
+    // `obtained_at` so queued tabs, other open tabs and reloads also see the
+    // access token as unusable and rotate with the stored successor instead of
+    // handing out a dead token.
+    this.store.write(this.recordFrom(tokens, expired));
+    // Checked against the raw deadline (without the 30 s proactive margin) so a
+    // short-lived token (`expires_in <= 30`) that arrived on time is still
+    // usable once, while a stalled response is rejected and the next call
+    // rotates cleanly with the stored successor.
+    if (expired) {
+      throw new AuthUnavailableError(
+        'the refresh response arrived after its access token had already expired',
+        { reason: 'network_error' },
+      );
+    }
     return tokens.accessToken;
+  }
+
+  /**
+   * The answer when another session replaced the one a refresh set out to
+   * rotate, before its POST or while it was in flight. The replacement's live
+   * token answers the caller. If it cannot, a replacement that holds a refresh
+   * token is still a session this call must not report as gone —
+   * AuthRequiredError means "the session was discarded" — so the caller is
+   * told to retry; one that can neither be used nor renewed is over.
+   */
+  private answerFromReplacement(replacement: StoredSession, phase: 'being prepared' | 'in flight'): string {
+    if (this.isUsableAccessToken(replacement)) return replacement.access_token;
+    if (replacement.refresh_token !== undefined) {
+      throw new AuthUnavailableError(`the stored session changed while the refresh was ${phase}`, {
+        reason: 'session_changed',
+      });
+    }
+    this.store.clear();
+    throw new AuthRequiredError('the replacement session has no usable token and cannot renew', {
+      reason: 'session_ended',
+    });
   }
 
   /**
@@ -506,10 +597,14 @@ class Client implements HesabimClient {
     this.store.rollback(checkpoint);
     throw new AuthUnavailableError(
       'this browser will not record the refresh, and the previous token could not be withdrawn',
+      { reason: 'storage_unavailable' },
     );
   }
 
-  private async exchangeCode(code: string, flow: FlowState): Promise<ValidatedTokens> {
+  private async exchangeCode(
+    code: string,
+    flow: FlowState,
+  ): Promise<{ tokens: ValidatedTokens; expired: boolean }> {
     const discovery = await this.discovery();
 
     const body = new URLSearchParams();
@@ -519,22 +614,24 @@ class Client implements HesabimClient {
     body.set('client_id', this.cfg.clientId);
     body.set('code_verifier', flow.code_verifier);
 
+    const monoBeforePost = monoNowMs();
     const response = await this.postForm(discovery.tokenEndpoint, body);
     const payload = await this.readJsonSafely(response);
+    const obtainedAt = nowSec();
 
     if (!response.ok) {
       const errorCode = oauthErrorCode(payload);
       if (errorCode) throw new CallbackError(errorCode);
       throw new AuthUnavailableError(
         `the token endpoint answered the code exchange with status ${response.status}`,
+        { reason: 'token_endpoint_error' },
       );
     }
 
     const tokens = validateTokenResponse(payload, {
       issuer: this.cfg.issuer,
       clientId: this.cfg.clientId,
-      clockSkewSec: this.cfg.clockSkewSec,
-      nowSec: nowSec(),
+      obtainedAt,
       // A refresh token only comes back when `offline_access` was requested, so
       // its absence here is legal; on the refresh path it is not.
       requireRefreshToken: false,
@@ -543,9 +640,13 @@ class Client implements HesabimClient {
     if (!tokens) {
       throw new AuthRequiredError(
         'the token endpoint returned a token set this SDK will not accept',
+        { reason: 'invalid_token_response' },
       );
     }
-    return tokens;
+    const deadline = this.anchorReceivedToken(tokens, monoBeforePost);
+    const monoAfterPost = monoNowMs();
+    const expired = deadline !== null && monoAfterPost !== null && monoAfterPost >= deadline;
+    return { tokens, expired };
   }
 
   private async postForm(endpoint: string, body: URLSearchParams): Promise<Response> {
@@ -564,7 +665,10 @@ class Client implements HesabimClient {
     } catch (cause) {
       // A blocked CORS preflight lands here too, as an opaque TypeError — see
       // the README: that is what an unregistered SPA origin looks like.
-      throw new AuthUnavailableError('the token endpoint could not be reached', { cause });
+      throw new AuthUnavailableError('the token endpoint could not be reached', {
+        cause,
+        reason: 'network_error',
+      });
     }
   }
 
@@ -576,22 +680,127 @@ class Client implements HesabimClient {
     }
   }
 
-  private recordFrom(tokens: ValidatedTokens): StoredSession {
+  private recordFrom(tokens: ValidatedTokens, expired = false): StoredSession {
     const record: StoredSession = {
       v: 1,
       issuer: this.cfg.issuer,
       client_id: this.cfg.clientId,
       access_token: tokens.accessToken,
       id_token: tokens.idToken,
-      expires_at: tokens.expiresAt,
+      expires_at: expired ? tokens.obtainedAt : tokens.expiresAt,
+      obtained_at: tokens.obtainedAt,
     };
     if (tokens.refreshToken !== undefined) record.refresh_token = tokens.refreshToken;
     return record;
   }
 
+  /**
+   * Whether the stored access token may be handed out. ALL of these must hold:
+   *
+   * 1. its claims pass the one decoder;
+   * 2. `now < expires_at - 30` on the device clock — self-consistent even when
+   *    that clock is wrong, because `expires_at` was written on it;
+   * 3. when `obtained_at` is present, `now >= obtained_at - 5` — UNLESS the
+   *    record has no refresh token AND this document already saw the token
+   *    before the jump (so its pre-jump monotonic deadline still bounds it).
+   *    Otherwise a backward jump inflates the remaining life rule 2 sees and
+   *    the token's age is unknowable;
+   * 4. the monotonic guard has not run out.
+   *
+   * Rules 2 and 3 see the jumps that cross the record's own timestamps. The
+   * guard sees a backward jump smaller than the token's age — which would
+   * otherwise hand out a token past its real expiry — only in a document that
+   * saw the token BEFORE the jump: after a reload, or in a tab that first reads
+   * the record after the jump, the guard is anchored lazily on the jumped wall
+   * clock (capped by the token's lifetime) and cannot see it.
+   *
+   * Unusable means "refresh" (through the one lock + marker path), so every
+   * rule errs towards one extra rotation. Without a refresh token, unusable
+   * means the session ends — which is why a document that ALREADY saw the token
+   * before a backward jump keeps serving it until its monotonic deadline (a
+   * user correcting a fast clock is not signed out mid-page), while a new
+   * document that first reads it after the jump cannot know its age and ends
+   * the session instead of re-serving a dead token on every reload.
+   */
   private isUsableAccessToken(record: StoredSession): boolean {
-    if (nowSec() >= record.expires_at - REFRESH_MARGIN_SEC) return false;
-    return decodeAccessClaims(record.access_token, this.cfg.issuer) !== null;
+    if (decodeAccessClaims(record.access_token, this.cfg.issuer) === null) return false;
+    const now = nowSec();
+    const seenBefore = this.monotonicDeadlines.has(record.access_token);
+    const backward =
+      record.obtained_at !== undefined && now < record.obtained_at - BACKWARD_TOLERANCE_SEC;
+    // Evaluated first so a token is anchored on its FIRST sight even when a
+    // clock rule below already refuses it — a later sight must not be able to
+    // anchor it with a deadline the clock has since inflated. When the clock is
+    // already before `obtained_at` on first sight, the token's age is
+    // unknowable, so it is anchored as already expired rather than given a
+    // fresh lifetime (preventing a second call in the same document from
+    // seeing `seenBefore === true` with an inflated deadline).
+    const monotonicOk = this.withinMonotonicDeadline(record, now, backward);
+    if (now >= record.expires_at - REFRESH_MARGIN_SEC) return false;
+    if (backward && (record.refresh_token !== undefined || !seenBefore)) {
+      return false;
+    }
+    return monotonicOk;
+  }
+
+  /**
+   * The monotonic guard. In-memory, per document, keyed by the access token,
+   * on `performance.now()` — which a wall-clock change does not move. It can
+   * only make a token UNUSABLE, never usable, and a token's deadline is set
+   * once — on first sight, or when this document received it — so a later
+   * wall-clock change cannot move it. Skipped where there is no monotonic clock.
+   *
+   * A token first seen here (another tab got it, or the page reloaded) is
+   * anchored lazily: whatever life the record says is left, capped by the
+   * token's lifetime — `expires_at - obtained_at`, or for a 0.1.x record
+   * without `obtained_at` the access token's own `exp - iat` when readable.
+   * If the wall clock is already behind `obtained_at` on first sight, its age
+   * is unknowable and it is anchored at `mono` (expired immediately).
+   * A token THIS document received is anchored before its POST instead (see
+   * `anchorReceivedToken`), which is the conservative end of the window.
+   */
+  private withinMonotonicDeadline(record: StoredSession, now: number, backward: boolean): boolean {
+    const mono = monoNowMs();
+    if (mono === null) return true;
+
+    let deadline = this.monotonicDeadlines.get(record.access_token);
+    if (deadline === undefined) {
+      let remaining: number;
+      if (backward) {
+        remaining = 0;
+      } else {
+        const lifetime =
+          record.obtained_at !== undefined
+            ? record.expires_at - record.obtained_at
+            : accessTokenLifetimeSec(record.access_token);
+        remaining = record.expires_at - now;
+        if (lifetime !== null) remaining = Math.min(remaining, lifetime);
+      }
+      deadline = mono + Math.max(0, remaining) * 1000;
+      this.setMonotonicDeadline(record.access_token, deadline);
+    }
+    return mono < deadline - REFRESH_MARGIN_SEC * 1000;
+  }
+
+  /**
+   * The receiving document's anchor: the instant BEFORE the POST, plus
+   * `expires_in`. Returns the recorded monotonic deadline, or `null` when
+   * there is no monotonic clock.
+   */
+  private anchorReceivedToken(tokens: ValidatedTokens, monoBeforePost: number | null): number | null {
+    if (monoBeforePost === null) return null;
+    const deadline = monoBeforePost + tokens.lifetimeSec * 1000;
+    this.setMonotonicDeadline(tokens.accessToken, deadline);
+    return deadline;
+  }
+
+  /** Records a deadline, dropping the oldest entry past the bound. */
+  private setMonotonicDeadline(token: string, deadline: number): void {
+    this.monotonicDeadlines.set(token, deadline);
+    if (this.monotonicDeadlines.size > MAX_MONOTONIC_DEADLINES) {
+      const oldest = this.monotonicDeadlines.keys().next().value as string;
+      this.monotonicDeadlines.delete(oldest);
+    }
   }
 
   private cleanCallbackUrl(): void {
@@ -654,7 +863,6 @@ function resolveConfig(config: HesabimConfig): ResolvedConfig {
     clientId: config.clientId,
     redirectUri: config.redirectUri,
     scopes: DEFAULT_SCOPES,
-    clockSkewSec: DEFAULT_CLOCK_SKEW_SEC,
   };
 
   if (config.scopes !== undefined) {
@@ -671,6 +879,9 @@ function resolveConfig(config: HesabimConfig): ResolvedConfig {
     resolved.postLogoutRedirectUri = config.postLogoutRedirectUri;
   }
 
+  // Deprecated and without effect: no token is judged against the device
+  // clock any more. Still validated, so a configuration that was rejected
+  // before is rejected now and one that was accepted still is.
   if (config.clockSkewSec !== undefined) {
     if (
       typeof config.clockSkewSec !== 'number' ||
@@ -679,7 +890,6 @@ function resolveConfig(config: HesabimConfig): ResolvedConfig {
     ) {
       throw new Error('config.clockSkewSec must be a non-negative number of seconds');
     }
-    resolved.clockSkewSec = config.clockSkewSec;
   }
 
   if (config.scopeResolver !== undefined) {

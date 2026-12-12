@@ -9,8 +9,11 @@ import { getLocalStorage } from './env.js';
  * accepted risk here given first-party apps, ~10 minute access tokens and
  * refresh rotation with reuse detection.
  *
- * `expires_at` and `refresh_pending.at` are whole SECONDS since the epoch, the
- * same unit as a JWT `exp`.
+ * `expires_at`, `obtained_at` and `refresh_pending.at` are SECONDS since the
+ * epoch on THIS DEVICE'S clock — the same unit as a JWT `exp`, but never
+ * compared with one. A device clock that is wrong is self-consistent with
+ * these values; a device clock that JUMPS is what `obtained_at` and the
+ * client's monotonic guard exist to catch.
  */
 export interface StoredSession {
   v: 1;
@@ -19,11 +22,26 @@ export interface StoredSession {
   access_token: string;
   refresh_token?: string;
   id_token: string;
+  /** `obtained_at + floor(expires_in)`. */
   expires_at: number;
+  /**
+   * Device seconds at which the token answer arrived. Absent in records
+   * written by 0.1.x, which are still read (and are never forced to refresh
+   * because of it). When present it is a finite number no later than
+   * `expires_at`; a "now" more than a few seconds BEFORE it means the device
+   * clock went backwards since, and the access token's remaining life can no
+   * longer be read off `expires_at`.
+   */
+  obtained_at?: number;
   /**
    * Set immediately before a refresh POST and cleared by the write that stores
    * the response. Seeing one that nobody is currently resolving means a tab died
    * mid-refresh and the stored refresh token may already have been spent.
+   *
+   * `at` is informational and PRESENCE-ONLY. It is never a lease and never
+   * expires by time: whether a marker is live or abandoned is decided by who
+   * holds the refresh lock, not by any clock, so a clock change can neither
+   * revive a spent refresh token nor kill a healthy rotation.
    */
   refresh_pending?: { at: number };
 }
@@ -279,6 +297,16 @@ export class SessionStore {
       expires_at: expiresAt,
     };
 
+    const obtainedAt = value['obtained_at'];
+    if (obtainedAt !== undefined) {
+      // Validated when present, tolerated when absent (a 0.1.x record). A
+      // value that cannot be one this SDK wrote makes the RECORD malformed:
+      // silently dropping it would quietly switch off the backward-jump check.
+      if (typeof obtainedAt !== 'number' || !Number.isFinite(obtainedAt)) return null;
+      if (obtainedAt > expiresAt) return null;
+      record.obtained_at = obtainedAt;
+    }
+
     const refreshToken = value['refresh_token'];
     if (refreshToken !== undefined) {
       if (typeof refreshToken !== 'string' || refreshToken.length === 0) return null;
@@ -318,5 +346,6 @@ function fingerprintOf(record: StoredSession | null): string {
     record.id_token,
     record.expires_at,
     record.refresh_pending ? record.refresh_pending.at : null,
+    record.obtained_at ?? null,
   ]);
 }

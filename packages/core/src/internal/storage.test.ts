@@ -95,6 +95,48 @@ describe('SessionStore.read', () => {
     expect(newStore().read()?.refresh_pending).toEqual(record.refresh_pending);
   });
 
+  it('reads obtained_at back, and reads a 0.1 record without it', () => {
+    const now = nowSec();
+    const withIt = validRecord({ obtained_at: now, expires_at: now + 600 });
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(withIt));
+    expect(newStore().read()).toEqual(withIt);
+
+    const legacy = validRecord();
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(legacy));
+    const read = newStore().read();
+    expect(read).toEqual(legacy);
+    expect(read).not.toHaveProperty('obtained_at');
+  });
+
+  it('treats an obtained_at this SDK could not have written as a malformed record', () => {
+    const now = nowSec();
+    const cases: unknown[] = ['now', null, true, now + 601];
+    for (const obtainedAt of cases) {
+      window.localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ ...validRecord({ expires_at: now + 600 }), obtained_at: obtainedAt }),
+      );
+      expect(newStore().read(), String(obtainedAt)).toBeNull();
+    }
+    // Equal to expires_at is the boundary of "no later than": still a record.
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify(validRecord({ expires_at: now + 600, obtained_at: now + 600 })),
+    );
+    expect(newStore().read()).not.toBeNull();
+  });
+
+  it('still parses a record carrying a field it does not know', () => {
+    // A newer SDK version may add fields without bumping the envelope; an older
+    // reader must not sign the user out over them.
+    const record = validRecord({ obtained_at: nowSec() });
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ ...record, some_future_field: { x: 1 } }),
+    );
+    expect(newStore().read()).toEqual(record);
+  });
+
   it('reads as signed out when localStorage throws', () => {
     const store = newStore();
     vi.spyOn(window.localStorage, 'getItem').mockImplementation(() => {
@@ -128,6 +170,21 @@ describe('SessionStore notification', () => {
 
     expect(seen).toHaveLength(1);
     expect(seen[0]?.id_token).toBe(renamed.id_token);
+  });
+
+  it('fires when only obtained_at changes', () => {
+    const store = newStore();
+    const now = nowSec();
+    const record = validRecord({ expires_at: now + 600, obtained_at: now });
+    store.write(record);
+    const listener = vi.fn();
+    store.subscribe(listener);
+
+    store.write({ ...record });
+    expect(listener).not.toHaveBeenCalled();
+
+    store.write({ ...record, obtained_at: now - 1 });
+    expect(listener).toHaveBeenCalledTimes(1);
   });
 
   it('does not fire when the record is written unchanged', () => {
