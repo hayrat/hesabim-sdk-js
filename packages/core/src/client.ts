@@ -34,8 +34,7 @@ const BACKWARD_TOLERANCE_SEC = 5;
 
 /**
  * How many access tokens the monotonic guard remembers. Only the current one
- * matters; a few more keep a token that briefly reappears (a rolled-back
- * write, another tab's record) from being re-anchored with a later deadline.
+ * matters; the bound just keeps the map from growing for the life of the page.
  */
 const MAX_MONOTONIC_DEADLINES = 4;
 
@@ -89,8 +88,8 @@ class Client implements HesabimClient {
   private localRefresh: Promise<string> | null = null;
   /**
    * The monotonic guard: access token → the `performance.now()` instant at
-   * which it stops being usable in THIS document. Insertion-ordered and
-   * bounded; an entry is never moved later once set. See `isUsableAccessToken`.
+   * which it stops being usable in THIS document. Bounded, oldest entry
+   * dropped first. See `isUsableAccessToken`.
    */
   private readonly monotonicDeadlines = new Map<string, number>();
 
@@ -440,13 +439,10 @@ class Client implements HesabimClient {
       });
     }
     if (current.refresh_token !== refreshToken) {
-      // The session this call set out to rotate is gone. If its replacement is
-      // live, that answers the caller; rotating a token this path never read
-      // synchronously is exactly the clobbering this guard exists to prevent.
-      if (this.isUsableAccessToken(current)) return current.access_token;
-      throw new AuthUnavailableError('the stored session changed while the refresh was being prepared', {
-        reason: 'session_changed',
-      });
+      // The session this call set out to rotate is gone. Rotating a token this
+      // path never read synchronously is exactly the clobbering this guard
+      // exists to prevent, so the replacement answers instead.
+      return this.answerFromReplacement(current, 'being prepared');
     }
 
     const body = new URLSearchParams();
@@ -478,21 +474,8 @@ class Client implements HesabimClient {
     const after = this.store.read();
     if (!after || !after.refresh_pending || after.refresh_token !== refreshToken) {
       if (after && after.refresh_token !== refreshToken) {
-        // REPLACED by another session (a sign-in completed elsewhere). Its
-        // live token answers the caller. If it cannot, it is still a session
-        // this call must not report as gone: AuthRequiredError means "the
-        // session was discarded", and this one can renew itself.
-        if (this.isUsableAccessToken(after)) return after.access_token;
-        if (after.refresh_token !== undefined) {
-          throw new AuthUnavailableError('the stored session changed while its refresh was in flight', {
-            reason: 'session_changed',
-          });
-        }
-        // The replacement can neither be used nor renewed: it is over.
-        this.store.clear();
-        throw new AuthRequiredError('the replacement session has no usable token and cannot renew', {
-          reason: 'session_ended',
-        });
+        // REPLACED by another session (a sign-in completed elsewhere).
+        return this.answerFromReplacement(after, 'in flight');
       }
       throw new AuthRequiredError('the session ended while its refresh was in flight', {
         reason: 'session_ended',
@@ -541,6 +524,27 @@ class Client implements HesabimClient {
     // One write: the new token set lands and the marker disappears together.
     this.store.write(this.recordFrom(tokens));
     return tokens.accessToken;
+  }
+
+  /**
+   * The answer when another session replaced the one a refresh set out to
+   * rotate, before its POST or while it was in flight. The replacement's live
+   * token answers the caller. If it cannot, a replacement that holds a refresh
+   * token is still a session this call must not report as gone —
+   * AuthRequiredError means "the session was discarded" — so the caller is
+   * told to retry; one that can neither be used nor renewed is over.
+   */
+  private answerFromReplacement(replacement: StoredSession, phase: 'being prepared' | 'in flight'): string {
+    if (this.isUsableAccessToken(replacement)) return replacement.access_token;
+    if (replacement.refresh_token !== undefined) {
+      throw new AuthUnavailableError(`the stored session changed while the refresh was ${phase}`, {
+        reason: 'session_changed',
+      });
+    }
+    this.store.clear();
+    throw new AuthRequiredError('the replacement session has no usable token and cannot renew', {
+      reason: 'session_ended',
+    });
   }
 
   /**
@@ -672,16 +676,24 @@ class Client implements HesabimClient {
    * 1. its claims pass the one decoder;
    * 2. `now < expires_at - 30` on the device clock — self-consistent even when
    *    that clock is wrong, because `expires_at` was written on it;
-   * 3. when `obtained_at` is present, `now >= obtained_at - 5`: the clock has
-   *    not gone backwards since the token arrived (a backward jump inflates
-   *    the remaining life rule 2 sees, so the token's age is unknowable);
+   * 3. when `obtained_at` is present AND the record holds a refresh token,
+   *    `now >= obtained_at - 5`: the clock has not gone backwards since the
+   *    token arrived (a backward jump inflates the remaining life rule 2 sees,
+   *    so the token's age is unknowable);
    * 4. the monotonic guard has not run out.
    *
-   * Rules 2 and 3 see the jumps that cross the record's own timestamps; the
-   * guard sees the rest — a backward jump smaller than the token's age, which
-   * would otherwise hand out a token past its real expiry. Unusable means
-   * "refresh" (through the one lock + marker path), never anything more
-   * drastic, so every rule errs towards one extra rotation.
+   * Rules 2 and 3 see the jumps that cross the record's own timestamps. The
+   * guard sees a backward jump smaller than the token's age — which would
+   * otherwise hand out a token past its real expiry — only in a document that
+   * saw the token BEFORE the jump: after a reload, or in a tab that first reads
+   * the record after the jump, the guard is anchored lazily on the jumped wall
+   * clock (capped by the token's lifetime) and cannot see it.
+   *
+   * Unusable means "refresh" (through the one lock + marker path), so every
+   * rule errs towards one extra rotation. Without a refresh token, unusable
+   * means the session ends — which is why rule 3 does not apply there: a
+   * backward jump (a user correcting a fast clock) must not sign out a session
+   * that cannot renew, and rule 2 and the guard still bound its token.
    */
   private isUsableAccessToken(record: StoredSession): boolean {
     if (decodeAccessClaims(record.access_token, this.cfg.issuer) === null) return false;
@@ -691,7 +703,11 @@ class Client implements HesabimClient {
     // anchor it with a deadline the clock has since inflated.
     const monotonicOk = this.withinMonotonicDeadline(record, now);
     if (now >= record.expires_at - REFRESH_MARGIN_SEC) return false;
-    if (record.obtained_at !== undefined && now < record.obtained_at - BACKWARD_TOLERANCE_SEC) {
+    if (
+      record.refresh_token !== undefined &&
+      record.obtained_at !== undefined &&
+      now < record.obtained_at - BACKWARD_TOLERANCE_SEC
+    ) {
       return false;
     }
     return monotonicOk;
@@ -700,8 +716,9 @@ class Client implements HesabimClient {
   /**
    * The monotonic guard. In-memory, per document, keyed by the access token,
    * on `performance.now()` — which a wall-clock change does not move. It can
-   * only make a token UNUSABLE, never usable, and a deadline once set is never
-   * moved later. Skipped where there is no monotonic clock.
+   * only make a token UNUSABLE, never usable, and a token's deadline is set
+   * once — on first sight, or when this document received it — so a later
+   * wall-clock change cannot move it. Skipped where there is no monotonic clock.
    *
    * A token first seen here (another tab got it, or the page reloaded) is
    * anchored lazily: whatever life the record says is left, capped by the
@@ -734,16 +751,12 @@ class Client implements HesabimClient {
     this.setMonotonicDeadline(tokens.accessToken, monoBeforePost + tokens.lifetimeSec * 1000);
   }
 
-  /** Records a deadline, keeping the earlier one if the token already has one. */
+  /** Records a deadline, dropping the oldest entry past the bound. */
   private setMonotonicDeadline(token: string, deadline: number): void {
-    const existing = this.monotonicDeadlines.get(token);
-    if (existing !== undefined && existing <= deadline) return;
-    this.monotonicDeadlines.delete(token);
     this.monotonicDeadlines.set(token, deadline);
-    while (this.monotonicDeadlines.size > MAX_MONOTONIC_DEADLINES) {
-      const oldest = this.monotonicDeadlines.keys().next();
-      if (oldest.done) break;
-      this.monotonicDeadlines.delete(oldest.value);
+    if (this.monotonicDeadlines.size > MAX_MONOTONIC_DEADLINES) {
+      const oldest = this.monotonicDeadlines.keys().next().value as string;
+      this.monotonicDeadlines.delete(oldest);
     }
   }
 

@@ -60,10 +60,10 @@ export function decodeAccessClaims(token: unknown, issuer: string): AccessClaims
   const payload = parts.payload;
 
   // Byte-exact on the TOKEN's side; only the configured value is normalized.
-  // The backend refuses to boot with a trailing-slash ISSUER_URL ("clients
-  // match the iss claim exactly", cmd/public validateIssuer), and the Go SDK
-  // compares the claim verbatim — normalizing the claim here would accept an
-  // iss the reference implementation rejects.
+  // The IdP refuses to start with a trailing-slash issuer URL (clients match
+  // the iss claim exactly), and the Go SDK compares the claim verbatim —
+  // normalizing the claim here would accept an iss the reference
+  // implementation rejects.
   if (payload['iss'] !== normalizeIssuer(issuer)) return null;
   if (!isSingleAudience(payload['aud'])) return null;
   if (!isNonEmptyString(payload['sub'])) return null;

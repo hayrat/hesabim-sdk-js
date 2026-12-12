@@ -36,12 +36,17 @@ pending authorizations server-side. Details:
 Two residual limits are accepted and documented there:
 
 1. A backward clock jump smaller than the access token's age, followed by a
-   reload, can hand out an expired access token for less than 10 minutes. The
+   reload (or read first in a tab opened after the jump — the monotonic guard
+   only covers a page that saw the token before the jump), can hand out an
+   expired access token for less than 10 minutes. The
    resource server rejects it (401) — signature and `exp` are always verified
    server-side. A 401 does not itself trigger a refresh; the SDK refreshes
    once the token's local deadline passes.
-2. Without `offline_access`, a forward clock jump past the access token's
-   expiry ends the session locally (`isAuthenticated()` is `false`).
+2. Without `offline_access` there is no refresh token: a forward clock jump
+   past the access token's expiry ends the session locally
+   (`isAuthenticated()` is `false`). A backward jump does not end it; the
+   access token is served until its real expiry (after a reload, for at most
+   its lifetime, as in 1), then the session ends as it would have anyway.
 
 An authorization URL built by `login()` but never opened is no longer aged out
 in the browser; it stays redeemable in that tab until a sign-in completes there,

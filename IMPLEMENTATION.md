@@ -857,11 +857,15 @@ refresh ve süren oturum bozulmaz:
   konfigürasyondan silebilirsin.
 
 Bilinen iki sınır: (1) token yaşından küçük bir geri sıçramanın ardından sayfa
-yenilenirse en fazla ~10 dk süresi geçmiş bir access token verilebilir — API 401
+yenilenirse (ya da oturumu sıçramadan sonra ilk kez okuyan yeni bir sekmede —
+monoton saat yalnız token'ı sıçramadan önce görmüş sayfayı korur) en fazla
+~10 dk süresi geçmiş bir access token verilebilir — API 401
 döner. 401 tek başına yenileme başlatmaz: SDK, token'ın yerel süresi (cihaz
 saati ya da monoton saat) dolduğunda yeniler ve durum kendiliğinden düzelir; (2) `offline_access` yoksa saatin ileri
 sıçraması oturumu yerelde bitirir (`isAuthenticated()` false) — yenileyecek
-token yoktur.
+token yoktur. Geri sıçrama ise oturumu bitirmez: access token gerçek süresi
+dolana kadar (sayfa yenilendiyse en fazla kendi ömrü kadar, bkz. 1) verilir,
+sonra oturum sıçrama olmasaydı nasıl bitecekse öyle biter.
 
 ### 8.3 Kesinlikle olmayanlar (tasarım kararı)
 

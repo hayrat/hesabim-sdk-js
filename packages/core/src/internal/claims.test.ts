@@ -38,8 +38,8 @@ describe('decodeAccessClaims — token envelope', () => {
   });
 
   it('compares the token iss byte-exactly — a trailing slash IN THE TOKEN is another issuer', () => {
-    // The backend refuses to boot with a trailing-slash ISSUER_URL ("clients
-    // match the iss claim exactly"), and the Go SDK compares the claim
+    // The IdP refuses to start with a trailing-slash issuer URL (clients match
+    // the iss claim exactly), and the Go SDK compares the claim
     // verbatim. Normalizing the claim here would accept a token the reference
     // implementation rejects.
     expect(decodeAccessClaims(accessToken({ iss: `${ISSUER}/` }), ISSUER)).toBeNull();

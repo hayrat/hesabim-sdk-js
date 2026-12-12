@@ -18,11 +18,13 @@ import {
   installWebLocks,
   jsonResponse,
   nowSec,
+  otherTabWrites,
   readStored,
   seedFlow,
   seedSession,
   serverNowSec,
   setUrl,
+  storedRecord,
   tokenResponse,
 } from './test-support/harness.js';
 import type { FetchMock, TestClock } from './test-support/harness.js';
@@ -424,6 +426,65 @@ describe('clock jumps in a running session', () => {
     // Nothing can renew it: this is the documented cost of a forward jump
     // without offline_access.
     expect(subject.isAuthenticated()).toBe(false);
+  });
+
+  it('keeps a session without a refresh token through a backward jump larger than the token s age', async () => {
+    // The user corrects a fast clock. Rule 3 would make the token unusable,
+    // and with nothing to renew it that would sign the user out; it does not
+    // apply here. The monotonic guard still ends the token at its real expiry.
+    const clock = deviceClock();
+    const record = seedSession({ refresh_token: undefined, expires_at: nowSec() + 600, obtained_at: nowSec() });
+    const calls = installFetch();
+    const subject = client();
+    await expect(subject.getAccessToken()).resolves.toBe(record.access_token);
+
+    clock.advance(100);
+    clock.jump(-3600);
+
+    expect(subject.isAuthenticated()).toBe(true);
+    await expect(subject.getAccessToken()).resolves.toBe(record.access_token);
+    expect(readStored()?.access_token).toBe(record.access_token);
+    expect(calls.tokenCalls).toHaveLength(0);
+
+    clock.advance(470); // 570 s real age: inside the margin of the real expiry
+    expect(subject.isAuthenticated()).toBe(false);
+  });
+
+  it('anchors a token on its first sight even when a clock rule already refuses it', async () => {
+    // The first read (a passive isAuthenticated()) finds the token expired by
+    // the wall clock. The clock then goes back 400 s, so by expires_at the
+    // token looks 300 s old with 300 s left. The deadline set at that first
+    // read — already passed — must stand, not one taken from the jumped clock.
+    const clock = deviceClock();
+    const record = seedSession({ expires_at: nowSec() - 100, obtained_at: nowSec() - 700 });
+    const calls = installFetch({ token: () => jsonResponse(tokenResponse()) });
+    const subject = client();
+    expect(subject.isAuthenticated()).toBe(true);
+
+    clock.jump(-400);
+    expect(nowSec()).toBeLessThan(record.expires_at - 30); // rules 2 and 3 say "fine"
+    expect(nowSec()).toBeGreaterThanOrEqual((record.obtained_at ?? 0) - 5);
+
+    await expect(subject.getAccessToken()).resolves.not.toBe(record.access_token);
+    expect(calls.tokenCalls).toHaveLength(1);
+  });
+
+  it('remembers a bounded number of tokens however many it sees', async () => {
+    deviceClock();
+    seedSession({ expires_at: nowSec() - 10 });
+    installFetch({ token: () => jsonResponse(tokenResponse()) });
+    const subject = client();
+    const guard = (subject as unknown as { monotonicDeadlines: Map<string, number> }).monotonicDeadlines;
+
+    for (let i = 0; i < 20; i += 1) {
+      otherTabWrites(storedRecord());
+      expect(subject.isAuthenticated()).toBe(true);
+    }
+    otherTabWrites(storedRecord({ expires_at: nowSec() - 10 }));
+    await subject.getAccessToken(); // and one this document received itself
+
+    expect(guard.size).toBeGreaterThan(0);
+    expect(guard.size).toBeLessThanOrEqual(4);
   });
 });
 

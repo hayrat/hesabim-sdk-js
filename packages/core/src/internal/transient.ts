@@ -18,8 +18,7 @@ import { getSessionStorage } from './env.js';
  * pending sign-in instead is all server-side or structural:
  *
  * - the IdP expires the authorization request it opens at `/authorize` after
- *   ten minutes (`oidc.AuthRequestTTL`) and the code it issues after two
- *   (`oidc.AuthCodeTTL`), and a code is single use;
+ *   ten minutes and the code it issues after two, and a code is single use;
  * - `state` is 256 random bits and single use here (confirmed removal);
  * - PKCE and the nonce bind the exchange to this flow;
  * - sessionStorage is per tab, and at most `MAX_FLOWS` flows are kept.

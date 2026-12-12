@@ -277,12 +277,14 @@ page is open (NTP, the user fixing it, a laptop waking up). Since 0.2.0:
 - *Access-token freshness survives clock jumps.* The record stores
   `obtained_at` (device time when the answer arrived) and
   `expires_at = obtained_at + expires_in`. The token is handed out only when
-  `now < expires_at - 30` **and** the clock has not gone back more than 5 s
-  before `obtained_at` **and** an in-memory monotonic guard
-  (`performance.now()`, which a clock change does not move) has not run out.
-  Anything else is "refresh" — through the same lock, marker and re-read path
-  as every other rotation, so a jump costs at most one rotation and a queued
-  tab adopts the other tab's successor without a second POST.
+  `now < expires_at - 30` **and**, for a session that holds a refresh token,
+  the clock has not gone back more than 5 s before `obtained_at` **and** an
+  in-memory monotonic guard (`performance.now()`, which a clock change does
+  not move) has not run out. Anything else is "refresh" — through the same
+  lock, marker and re-read path as every other rotation, so a jump costs at
+  most one rotation and a queued tab adopts the other tab's successor without
+  a second POST. A session without a refresh token cannot refresh, so a
+  backward jump alone does not end it (see limit 2).
 - *The sign-in flow is not aged by the clock.* `login()`'s sessionStorage record
   has no client-side TTL any more: the IdP bounds a pending authorization
   itself (a 10-minute request, a 2-minute single-use code), `state` is 256-bit
@@ -296,14 +298,20 @@ page is open (NTP, the user fixing it, a laptop waking up). Since 0.2.0:
 
 Known limits, both self-healing or inherent:
 
-1. A backward clock jump *smaller than the token's age*, followed by a page
-   reload, can hand out an access token that expired up to ~10 minutes ago
-   (the reloaded page cannot know how old it really is). The API answers 401.
-   A 401 does not itself trigger a refresh: the SDK refreshes once the token's
-   local deadline (device clock or monotonic clock) passes, and it heals then.
-2. Without `offline_access` there is no refresh token, so a forward jump past
-   the access token's expiry ends the session locally — `isAuthenticated()`
-   becomes `false` and the user signs in again.
+1. The monotonic guard only sees a backward jump in a page that read the
+   token *before* the jump. A backward clock jump *smaller than the token's
+   age*, followed by a page reload (or a tab that first reads the session
+   after the jump), can hand out an access token that expired up to
+   ~10 minutes ago (that page cannot know how old it really is). The API
+   answers 401. A 401 does not itself trigger a refresh: the SDK refreshes
+   once the token's local deadline (device clock or monotonic clock) passes,
+   and it heals then.
+2. Without `offline_access` there is no refresh token. A forward jump past the
+   access token's expiry ends the session locally — `isAuthenticated()`
+   becomes `false` and the user signs in again. A backward jump does not end
+   it: the token is handed out until its real expiry in a page that read it
+   before the jump, and after a reload for at most its lifetime (≤ 10 minutes,
+   limit 1); then the session ends as it would have without the jump.
 
 **When Web Storage is blocked** (Safari private browsing, third-party storage
 restrictions), writes fail. The in-memory fallback covers the **token store

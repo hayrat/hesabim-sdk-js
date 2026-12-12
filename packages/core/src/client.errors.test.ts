@@ -17,6 +17,7 @@ import {
   jsonResponse,
   nowSec,
   otherTabWrites,
+  readStored,
   seedFlow,
   seedSession,
   setUrl,
@@ -203,6 +204,24 @@ describe('AuthRequiredError.reason', () => {
     answer.resolve(jsonResponse(tokenResponse()));
 
     await required(pending, 'session_ended');
+  });
+
+  it('session_ended — the session was replaced, before the POST, by one that can neither be used nor renewed', async () => {
+    installWebLocks();
+    seedSession({ expires_at: nowSec() - 10, refresh_token: SECRET_REFRESH });
+    const discoveryGate = deferred<Response>();
+    const calls = installFetch({ discovery: () => discoveryGate.promise });
+    const subject = client();
+
+    const pending = subject.getAccessToken();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const replacement = storedRecord({ expires_at: nowSec() - 10, refresh_token: undefined });
+    otherTabWrites(replacement);
+    discoveryGate.resolve(jsonResponse(DISCOVERY_DOCUMENT));
+
+    await required(pending, 'session_ended', [replacement.access_token]);
+    expect(calls.tokenCalls).toHaveLength(0);
+    expect(readStored()).toBeNull();
   });
 
   it('unknown — constructed by application code without a reason', () => {
