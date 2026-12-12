@@ -175,7 +175,7 @@ application can tell the user *why* without parsing messages:
 | `AuthUnavailableError.reason` | When |
 | --- | --- |
 | `discovery_failed` | The discovery document could not be fetched, read or accepted. |
-| `network_error` | The token endpoint could not be reached (a CORS block looks the same). |
+| `network_error` | The token endpoint could not be reached (a CORS block looks the same), or a stalled refresh response arrived after its access token had already expired (the rotated refresh token is stored, so retrying rotates cleanly). |
 | `token_endpoint_error` | The token endpoint answered with an error status that is not an OAuth error the SDK acts on. |
 | `invalid_token_response` | A refresh answered with a token set the SDK will not accept (the next call requires sign-in). |
 | `storage_unavailable` | Web Storage refused a write the step needs (`login()`'s flow, or the refresh marker). |
@@ -277,14 +277,14 @@ page is open (NTP, the user fixing it, a laptop waking up). Since 0.2.0:
 - *Access-token freshness survives clock jumps.* The record stores
   `obtained_at` (device time when the answer arrived) and
   `expires_at = obtained_at + expires_in`. The token is handed out only when
-  `now < expires_at - 30` **and**, for a session that holds a refresh token,
-  the clock has not gone back more than 5 s before `obtained_at` **and** an
-  in-memory monotonic guard (`performance.now()`, which a clock change does
-  not move) has not run out. Anything else is "refresh" — through the same
+  `now < expires_at - 30`, an in-memory monotonic guard (`performance.now()`,
+  which a clock change does not move) has not run out, **and** the clock has
+  not gone back more than 5 s before `obtained_at` (relaxed only when there is
+  no refresh token **and** this page already read the token before the jump,
+  see limit 2). Anything else is "refresh" — through the same
   lock, marker and re-read path as every other rotation, so a jump costs at
   most one rotation and a queued tab adopts the other tab's successor without
-  a second POST. A session without a refresh token cannot refresh, so a
-  backward jump alone does not end it (see limit 2).
+  a second POST.
 - *The sign-in flow is not aged by the clock.* `login()`'s sessionStorage record
   has no client-side TTL any more: the IdP bounds a pending authorization
   itself (a 10-minute request, a 2-minute single-use code), `state` is 256-bit
@@ -296,22 +296,36 @@ page is open (NTP, the user fixing it, a laptop waking up). Since 0.2.0:
   expires by time; only the refresh lock decides whether a marker is live, so
   no clock change can turn it into a replay.
 
-Known limits, both self-healing or inherent:
+Known limits, all self-healing or inherent:
 
 1. The monotonic guard only sees a backward jump in a page that read the
    token *before* the jump. A backward clock jump *smaller than the token's
    age*, followed by a page reload (or a tab that first reads the session
-   after the jump), can hand out an access token that expired up to
-   ~10 minutes ago (that page cannot know how old it really is). The API
-   answers 401. A 401 does not itself trigger a refresh: the SDK refreshes
-   once the token's local deadline (device clock or monotonic clock) passes,
-   and it heals then.
+   after the jump), can hand out an expired access token for at most its
+   lifetime (less than 10 minutes, until the wall clock reaches `expires_at` —
+   that page cannot know how old the token really is). The API answers 401. A
+   401 does not itself trigger a refresh: the SDK refreshes once the token's
+   local deadline (device clock or monotonic clock) passes, and it heals then.
 2. Without `offline_access` there is no refresh token. A forward jump past the
    access token's expiry ends the session locally — `isAuthenticated()`
-   becomes `false` and the user signs in again. A backward jump does not end
-   it: the token is handed out until its real expiry in a page that read it
-   before the jump, and after a reload for at most its lifetime (≤ 10 minutes,
-   limit 1); then the session ends as it would have without the jump.
+   becomes `false` and the user signs in again. A backward jump leaves the
+   session alive in a page that already read the token before the jump — the
+   monotonic guard keeps serving it until its real expiry, then ends it. A page
+   that first reads the session *after* a backward jump larger than the token's
+   age cannot know how old the token is and ends the session locally (the same
+   outcome as a forward jump; a legacy 0.1.x record has no `obtained_at`, so
+   each new document can only cap it by the token's own `exp - iat`); a jump
+   smaller than the token's age followed by a reload serves it for at most its
+   lifetime (less than 10 minutes, as in 1) and then ends it.
+3. A refresh response that arrives after its access token's monotonic deadline
+   is still stored (so the rotated refresh token is not lost), stamped with
+   `expires_at = obtained_at` so queued tabs, other open tabs and reloads do
+   not hand out the expired token either, and rejected with
+   `AuthUnavailableError` (`reason: 'network_error'`); the next call rotates
+   with the stored successor. On platforms where OS sleep pauses
+   `performance.now()`, a sleep mid-POST whose late response still completes is
+   not visible to this check — the API answers 401 and the SDK refreshes once
+   the local deadline passes.
 
 **When Web Storage is blocked** (Safari private browsing, third-party storage
 restrictions), writes fail. The in-memory fallback covers the **token store

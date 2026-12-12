@@ -225,8 +225,11 @@ class Client implements HesabimClient {
         });
       }
 
-      const tokens = await this.exchangeCode(code, flow);
-      this.store.write(this.recordFrom(tokens));
+      const { tokens, expired } = await this.exchangeCode(code, flow);
+      this.store.write(this.recordFrom(tokens, expired));
+      // Only now that a sign-in actually succeeded do the tab's other pending
+      // flows go away — a failed callback leaves concurrent attempts alone.
+      this.transient.clearAll();
 
       return flow.return_to === undefined ? {} : { returnTo: flow.return_to };
     } finally {
@@ -520,9 +523,25 @@ class Client implements HesabimClient {
 
     // Anchored BEFORE the write: the write notifies subscribers, whose
     // isAuthenticated() would otherwise anchor this token lazily, later.
-    this.anchorReceivedToken(tokens, monoBeforePost);
+    const deadline = this.anchorReceivedToken(tokens, monoBeforePost);
+    const monoAfterPost = monoNowMs();
+    const expired = deadline !== null && monoAfterPost !== null && monoAfterPost >= deadline;
     // One write: the new token set lands and the marker disappears together.
-    this.store.write(this.recordFrom(tokens));
+    // If the POST stalled past the token's own lifetime, stamp `expires_at` at
+    // `obtained_at` so queued tabs, other open tabs and reloads also see the
+    // access token as unusable and rotate with the stored successor instead of
+    // handing out a dead token.
+    this.store.write(this.recordFrom(tokens, expired));
+    // Checked against the raw deadline (without the 30 s proactive margin) so a
+    // short-lived token (`expires_in <= 30`) that arrived on time is still
+    // usable once, while a stalled response is rejected and the next call
+    // rotates cleanly with the stored successor.
+    if (expired) {
+      throw new AuthUnavailableError(
+        'the refresh response arrived after its access token had already expired',
+        { reason: 'network_error' },
+      );
+    }
     return tokens.accessToken;
   }
 
@@ -582,7 +601,10 @@ class Client implements HesabimClient {
     );
   }
 
-  private async exchangeCode(code: string, flow: FlowState): Promise<ValidatedTokens> {
+  private async exchangeCode(
+    code: string,
+    flow: FlowState,
+  ): Promise<{ tokens: ValidatedTokens; expired: boolean }> {
     const discovery = await this.discovery();
 
     const body = new URLSearchParams();
@@ -621,8 +643,10 @@ class Client implements HesabimClient {
         { reason: 'invalid_token_response' },
       );
     }
-    this.anchorReceivedToken(tokens, monoBeforePost);
-    return tokens;
+    const deadline = this.anchorReceivedToken(tokens, monoBeforePost);
+    const monoAfterPost = monoNowMs();
+    const expired = deadline !== null && monoAfterPost !== null && monoAfterPost >= deadline;
+    return { tokens, expired };
   }
 
   private async postForm(endpoint: string, body: URLSearchParams): Promise<Response> {
@@ -656,14 +680,14 @@ class Client implements HesabimClient {
     }
   }
 
-  private recordFrom(tokens: ValidatedTokens): StoredSession {
+  private recordFrom(tokens: ValidatedTokens, expired = false): StoredSession {
     const record: StoredSession = {
       v: 1,
       issuer: this.cfg.issuer,
       client_id: this.cfg.clientId,
       access_token: tokens.accessToken,
       id_token: tokens.idToken,
-      expires_at: tokens.expiresAt,
+      expires_at: expired ? tokens.obtainedAt : tokens.expiresAt,
       obtained_at: tokens.obtainedAt,
     };
     if (tokens.refreshToken !== undefined) record.refresh_token = tokens.refreshToken;
@@ -676,10 +700,11 @@ class Client implements HesabimClient {
    * 1. its claims pass the one decoder;
    * 2. `now < expires_at - 30` on the device clock — self-consistent even when
    *    that clock is wrong, because `expires_at` was written on it;
-   * 3. when `obtained_at` is present AND the record holds a refresh token,
-   *    `now >= obtained_at - 5`: the clock has not gone backwards since the
-   *    token arrived (a backward jump inflates the remaining life rule 2 sees,
-   *    so the token's age is unknowable);
+   * 3. when `obtained_at` is present, `now >= obtained_at - 5` — UNLESS the
+   *    record has no refresh token AND this document already saw the token
+   *    before the jump (so its pre-jump monotonic deadline still bounds it).
+   *    Otherwise a backward jump inflates the remaining life rule 2 sees and
+   *    the token's age is unknowable;
    * 4. the monotonic guard has not run out.
    *
    * Rules 2 and 3 see the jumps that cross the record's own timestamps. The
@@ -691,23 +716,28 @@ class Client implements HesabimClient {
    *
    * Unusable means "refresh" (through the one lock + marker path), so every
    * rule errs towards one extra rotation. Without a refresh token, unusable
-   * means the session ends — which is why rule 3 does not apply there: a
-   * backward jump (a user correcting a fast clock) must not sign out a session
-   * that cannot renew, and rule 2 and the guard still bound its token.
+   * means the session ends — which is why a document that ALREADY saw the token
+   * before a backward jump keeps serving it until its monotonic deadline (a
+   * user correcting a fast clock is not signed out mid-page), while a new
+   * document that first reads it after the jump cannot know its age and ends
+   * the session instead of re-serving a dead token on every reload.
    */
   private isUsableAccessToken(record: StoredSession): boolean {
     if (decodeAccessClaims(record.access_token, this.cfg.issuer) === null) return false;
     const now = nowSec();
+    const seenBefore = this.monotonicDeadlines.has(record.access_token);
+    const backward =
+      record.obtained_at !== undefined && now < record.obtained_at - BACKWARD_TOLERANCE_SEC;
     // Evaluated first so a token is anchored on its FIRST sight even when a
     // clock rule below already refuses it — a later sight must not be able to
-    // anchor it with a deadline the clock has since inflated.
-    const monotonicOk = this.withinMonotonicDeadline(record, now);
+    // anchor it with a deadline the clock has since inflated. When the clock is
+    // already before `obtained_at` on first sight, the token's age is
+    // unknowable, so it is anchored as already expired rather than given a
+    // fresh lifetime (preventing a second call in the same document from
+    // seeing `seenBefore === true` with an inflated deadline).
+    const monotonicOk = this.withinMonotonicDeadline(record, now, backward);
     if (now >= record.expires_at - REFRESH_MARGIN_SEC) return false;
-    if (
-      record.refresh_token !== undefined &&
-      record.obtained_at !== undefined &&
-      now < record.obtained_at - BACKWARD_TOLERANCE_SEC
-    ) {
+    if (backward && (record.refresh_token !== undefined || !seenBefore)) {
       return false;
     }
     return monotonicOk;
@@ -724,31 +754,44 @@ class Client implements HesabimClient {
    * anchored lazily: whatever life the record says is left, capped by the
    * token's lifetime — `expires_at - obtained_at`, or for a 0.1.x record
    * without `obtained_at` the access token's own `exp - iat` when readable.
+   * If the wall clock is already behind `obtained_at` on first sight, its age
+   * is unknowable and it is anchored at `mono` (expired immediately).
    * A token THIS document received is anchored before its POST instead (see
    * `anchorReceivedToken`), which is the conservative end of the window.
    */
-  private withinMonotonicDeadline(record: StoredSession, now: number): boolean {
+  private withinMonotonicDeadline(record: StoredSession, now: number, backward: boolean): boolean {
     const mono = monoNowMs();
     if (mono === null) return true;
 
     let deadline = this.monotonicDeadlines.get(record.access_token);
     if (deadline === undefined) {
-      const lifetime =
-        record.obtained_at !== undefined
-          ? record.expires_at - record.obtained_at
-          : accessTokenLifetimeSec(record.access_token);
-      let remaining = record.expires_at - now;
-      if (lifetime !== null) remaining = Math.min(remaining, lifetime);
+      let remaining: number;
+      if (backward) {
+        remaining = 0;
+      } else {
+        const lifetime =
+          record.obtained_at !== undefined
+            ? record.expires_at - record.obtained_at
+            : accessTokenLifetimeSec(record.access_token);
+        remaining = record.expires_at - now;
+        if (lifetime !== null) remaining = Math.min(remaining, lifetime);
+      }
       deadline = mono + Math.max(0, remaining) * 1000;
       this.setMonotonicDeadline(record.access_token, deadline);
     }
     return mono < deadline - REFRESH_MARGIN_SEC * 1000;
   }
 
-  /** The receiving document's anchor: the instant BEFORE the POST, plus `expires_in`. */
-  private anchorReceivedToken(tokens: ValidatedTokens, monoBeforePost: number | null): void {
-    if (monoBeforePost === null) return;
-    this.setMonotonicDeadline(tokens.accessToken, monoBeforePost + tokens.lifetimeSec * 1000);
+  /**
+   * The receiving document's anchor: the instant BEFORE the POST, plus
+   * `expires_in`. Returns the recorded monotonic deadline, or `null` when
+   * there is no monotonic clock.
+   */
+  private anchorReceivedToken(tokens: ValidatedTokens, monoBeforePost: number | null): number | null {
+    if (monoBeforePost === null) return null;
+    const deadline = monoBeforePost + tokens.lifetimeSec * 1000;
+    this.setMonotonicDeadline(tokens.accessToken, deadline);
+    return deadline;
   }
 
   /** Records a deadline, dropping the oldest entry past the bound. */

@@ -60,6 +60,11 @@ export class TransientStore {
    * A flow that is not stored cannot be finished — the callback's state lookup
    * fails closed — so `login()` refuses to redirect on `false` instead of
    * sending the user through a sign-in that is certain to fail on return.
+   *
+   * The write runs BEFORE eviction so a read-only or blocked storage never
+   * loses existing flows. Only when the write throws a quota error does the
+   * store evict this tab's oldest flows (lowest `seq` first) until the new flow
+   * fits; if it still cannot fit, every evicted flow is restored best-effort.
    */
   save(flow: FlowState): boolean {
     const storage = getSessionStorage();
@@ -69,11 +74,11 @@ export class TransientStore {
     const seq = existing.reduce((max, entry) => Math.max(max, entry.seq), 0) + 1;
     const key = this.prefix + flow.state;
     const value = JSON.stringify({ ...flow, seq });
-    try {
-      storage.setItem(key, value);
-      if (storage.getItem(key) !== value) return false;
-    } catch {
-      return false;
+
+    const first = this.tryWriteConfirmed(storage, key, value);
+    if (first === 'mismatch' || first === 'blocked') return false;
+    if (first === 'quota') {
+      if (!this.evictToFitAndWrite(storage, existing, key, value)) return false;
     }
 
     this.evictBeyondCap(storage, key);
@@ -88,10 +93,9 @@ export class TransientStore {
    * on the way — would turn one authorization code into a replayable one. A
    * flow that cannot be consumed is a flow that does not complete.
    *
-   * After a successful match every OTHER flow of this tab is removed too. That
-   * intentionally cancels concurrent sign-in attempts started in the same tab:
-   * one of them just finished, and the rest would only linger as redeemable
-   * state with no clock to age them.
+   * Other pending flows of this tab are left untouched here: a failed callback
+   * (`error=access_denied`, a failed token exchange) must not cancel concurrent
+   * sign-in attempts. Call `clearAll()` once a sign-in has succeeded.
    */
   consume(state: string): FlowState | null {
     const storage = getSessionStorage();
@@ -116,8 +120,88 @@ export class TransientStore {
     const flow = parseFlow(raw);
     if (!flow || flow.state !== state) return null;
 
-    this.removeAll(storage);
     return flow;
+  }
+
+  /**
+   * Removes every remaining pending flow of this tab. Called after a sign-in
+   * has succeeded and stored its session: with no clock to age them, other
+   * attempts started in the same tab would otherwise linger as redeemable state.
+   */
+  clearAll(): void {
+    const storage = getSessionStorage();
+    if (!storage) return;
+    this.removeAll(storage);
+  }
+
+  private tryWriteConfirmed(
+    storage: Storage,
+    key: string,
+    value: string,
+  ): 'ok' | 'mismatch' | 'quota' | 'blocked' {
+    try {
+      storage.setItem(key, value);
+      return storage.getItem(key) === value ? 'ok' : 'mismatch';
+    } catch (error) {
+      return isQuotaError(error) ? 'quota' : 'blocked';
+    }
+  }
+
+  /**
+   * Evicts this tab's oldest flows (lowest `seq` first) until the new flow fits
+   * in storage. If even removing all of this tab's flows does not free enough
+   * space (or a retry fails for another reason), every evicted entry is
+   * restored best-effort so a failed `save()` does not silently destroy
+   * existing pending flows.
+   */
+  private evictToFitAndWrite(
+    storage: Storage,
+    existing: Array<{ key: string; seq: number }>,
+    key: string,
+    value: string,
+  ): boolean {
+    const others = existing
+      .filter((entry) => entry.key !== key)
+      .sort((a, b) => a.seq - b.seq);
+    if (others.length === 0) return false;
+
+    const evicted: Array<{ key: string; raw: string }> = [];
+    const restore = (): void => {
+      for (const entry of evicted) {
+        try {
+          storage.setItem(entry.key, entry.raw);
+        } catch {
+          /* best effort */
+        }
+      }
+    };
+
+    const initialBatch = Math.max(1, others.length - (MAX_FLOWS - 1));
+    let index = 0;
+    while (index < others.length) {
+      const target = index === 0 ? Math.min(initialBatch, others.length) : index + 1;
+      try {
+        for (; index < target; index += 1) {
+          const k = (others[index] as { key: string }).key;
+          const raw = storage.getItem(k);
+          storage.removeItem(k);
+          if (raw !== null) evicted.push({ key: k, raw });
+        }
+      } catch {
+        restore();
+        return false;
+      }
+
+      const attempt = this.tryWriteConfirmed(storage, key, value);
+      if (attempt === 'ok') return true;
+      if (attempt !== 'quota') {
+        restore();
+        return false;
+      }
+    }
+
+    restore();
+    return false;
   }
 
   /**
@@ -212,4 +296,15 @@ function parseFlow(raw: string | null): FlowState | null {
   const returnTo = value['return_to'];
   if (typeof returnTo === 'string' && returnTo.length > 0) flow.return_to = returnTo;
   return flow;
+}
+
+function isQuotaError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const err = error as { name?: unknown; code?: unknown };
+  return (
+    err.name === 'QuotaExceededError' ||
+    err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    err.code === 22 ||
+    err.code === 1014
+  );
 }

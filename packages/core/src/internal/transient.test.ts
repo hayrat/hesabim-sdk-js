@@ -73,9 +73,9 @@ describe('TransientStore', () => {
     expect(store.consume('state-b')?.code_verifier).toBe('verifier-b');
   });
 
-  it('removes the tab s other flows once one is consumed', () => {
-    // Deliberate: with no clock to age them, the attempts that did NOT finish
-    // would otherwise stay redeemable for the life of the tab.
+  it('removes only the matched flow on consume and leaves the tab s other flows intact', () => {
+    // A failed callback (error=access_denied, network failure on exchange) must
+    // not cancel concurrent sign-in attempts in the same tab.
     const store = new TransientStore(STORAGE_KEY);
     store.save(flow({ state: 'state-a' }));
     store.save(flow({ state: 'state-b' }));
@@ -83,6 +83,19 @@ describe('TransientStore', () => {
     window.sessionStorage.setItem('unrelated.key', 'kept');
 
     expect(store.consume('state-b')).not.toBeNull();
+
+    expect(flowKeys()).toEqual(['state-a', 'state-c']);
+    expect(store.consume('state-b')).toBeNull();
+    expect(window.sessionStorage.getItem('unrelated.key')).toBe('kept');
+  });
+
+  it('clearAll removes every remaining flow of this tab while keeping unrelated keys', () => {
+    const store = new TransientStore(STORAGE_KEY);
+    store.save(flow({ state: 'state-a' }));
+    store.save(flow({ state: 'state-b' }));
+    window.sessionStorage.setItem('unrelated.key', 'kept');
+
+    store.clearAll();
 
     expect(flowKeys()).toEqual([]);
     expect(store.consume('state-a')).toBeNull();
@@ -237,5 +250,111 @@ describe('TransientStore', () => {
     expect(store.save(flow())).toBe(false);
     // Nothing was stored, so the callback will fail closed on the state lookup.
     expect(store.consume('state-1')).toBeNull();
+  });
+
+  it('recovers when sessionStorage is full at the cap by evicting the oldest flow and retrying once', () => {
+    const store = new TransientStore(STORAGE_KEY);
+    for (let i = 1; i <= MAX_FLOWS; i += 1) store.save(flow({ state: `s${i}` }));
+    expect(flowKeys()).toHaveLength(MAX_FLOWS);
+
+    const realSetItem = window.sessionStorage.setItem.bind(window.sessionStorage);
+    vi.spyOn(window.sessionStorage, 'setItem').mockImplementation((key, value) => {
+      if (flowKeys().length >= MAX_FLOWS) {
+        throw new DOMException('quota exceeded', 'QuotaExceededError');
+      }
+      realSetItem(key, value);
+    });
+
+    expect(store.save(flow({ state: 'newest' }))).toBe(true);
+    expect(flowKeys()).toHaveLength(MAX_FLOWS);
+    expect(flowKeys()).not.toContain('s1');
+    expect(flowKeys()).toContain('s2');
+    expect(flowKeys()).toContain('newest');
+  });
+
+  it('does not evict existing flows when storage throws a non-quota error at or below the cap', () => {
+    const store = new TransientStore(STORAGE_KEY);
+    for (let i = 1; i <= MAX_FLOWS; i += 1) store.save(flow({ state: `s${i}` }));
+    vi.spyOn(window.sessionStorage, 'setItem').mockImplementation(() => {
+      throw new DOMException('blocked', 'SecurityError');
+    });
+
+    expect(store.save(flow({ state: 'newest' }))).toBe(false);
+    expect(flowKeys()).toHaveLength(MAX_FLOWS);
+    expect(flowKeys()).toContain('s1');
+    expect(flowKeys()).not.toContain('newest');
+  });
+
+  it('evicts multiple oldest flows when a larger new flow needs more bytes than one eviction frees', () => {
+    const store = new TransientStore(STORAGE_KEY);
+    for (let i = 1; i <= MAX_FLOWS; i += 1) store.save(flow({ state: `s${i}` }));
+
+    const usedBytes = (): number => {
+      let total = 0;
+      for (let i = 0; i < window.sessionStorage.length; i += 1) {
+        const k = window.sessionStorage.key(i) as string;
+        total += k.length + (window.sessionStorage.getItem(k)?.length ?? 0);
+      }
+      return total;
+    };
+    const byteBudget = usedBytes() + 50;
+    const realSetItem = window.sessionStorage.setItem.bind(window.sessionStorage);
+    vi.spyOn(window.sessionStorage, 'setItem').mockImplementation((key, value) => {
+      const existingLen = window.sessionStorage.getItem(key)?.length ?? 0;
+      const delta = key.length + value.length - (existingLen > 0 ? key.length + existingLen : 0);
+      if (usedBytes() + delta > byteBudget) {
+        throw new DOMException('quota exceeded', 'QuotaExceededError');
+      }
+      realSetItem(key, value);
+    });
+
+    const large = flow({ state: 'large', return_to: `/${'a'.repeat(500)}` });
+    expect(store.save(large)).toBe(true);
+    expect(flowKeys()).toContain('large');
+    expect(flowKeys()).not.toContain('s1');
+    expect(flowKeys()).not.toContain('s2');
+    expect(flowKeys().length).toBeLessThan(MAX_FLOWS);
+  });
+
+  it('restores evicted flows when even clearing every flow cannot fit the new one', () => {
+    const store = new TransientStore(STORAGE_KEY);
+    for (let i = 1; i <= MAX_FLOWS; i += 1) store.save(flow({ state: `s${i}` }));
+
+    const usedBytes = (): number => {
+      let total = 0;
+      for (let i = 0; i < window.sessionStorage.length; i += 1) {
+        const k = window.sessionStorage.key(i) as string;
+        total += k.length + (window.sessionStorage.getItem(k)?.length ?? 0);
+      }
+      return total;
+    };
+    const byteBudget = usedBytes() + 20;
+    const realSetItem = window.sessionStorage.setItem.bind(window.sessionStorage);
+    vi.spyOn(window.sessionStorage, 'setItem').mockImplementation((key, value) => {
+      const existingLen = window.sessionStorage.getItem(key)?.length ?? 0;
+      const delta = key.length + value.length - (existingLen > 0 ? key.length + existingLen : 0);
+      if (usedBytes() + delta > byteBudget) {
+        throw new DOMException('quota exceeded', 'QuotaExceededError');
+      }
+      realSetItem(key, value);
+    });
+
+    const huge = flow({ state: 'huge', return_to: `/${'z'.repeat(byteBudget + 100)}` });
+    expect(store.save(huge)).toBe(false);
+    expect(flowKeys()).toHaveLength(MAX_FLOWS);
+    for (let i = 1; i <= MAX_FLOWS; i += 1) expect(flowKeys()).toContain(`s${i}`);
+  });
+
+  it('does not evict existing flows when storage silently ignores writes', () => {
+    const store = new TransientStore(STORAGE_KEY);
+    for (let i = 1; i <= MAX_FLOWS; i += 1) store.save(flow({ state: `s${i}` }));
+    vi.spyOn(window.sessionStorage, 'setItem').mockImplementation(() => {
+      /* accepted, and ignored */
+    });
+
+    expect(store.save(flow({ state: 'newest' }))).toBe(false);
+    expect(flowKeys()).toHaveLength(MAX_FLOWS);
+    expect(flowKeys()).toContain('s1');
+    expect(flowKeys()).not.toContain('newest');
   });
 });

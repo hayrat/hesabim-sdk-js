@@ -41,7 +41,9 @@ export type AuthRequiredReason =
  * - `discovery_failed` — the issuer's discovery document could not be fetched,
  *   read or accepted.
  * - `network_error` — the token endpoint could not be reached (this includes a
- *   CORS block, which the page cannot tell apart from a network failure).
+ *   CORS block, which the page cannot tell apart from a network failure), or a
+ *   stalled refresh response arrived after its access token had already
+ *   expired (the rotated refresh token is stored, so retrying rotates cleanly).
  * - `token_endpoint_error` — the token endpoint answered with an error status
  *   that is not an OAuth error this SDK acts on.
  * - `invalid_token_response` — a refresh answered with a token set this SDK

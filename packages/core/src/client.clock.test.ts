@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createHesabimClient } from './client.js';
-import { AuthRequiredError, AuthUnavailableError } from './errors.js';
+import { AuthRequiredError, AuthUnavailableError, CallbackError } from './errors.js';
 import type { HesabimClient } from './types.js';
 import {
   CLIENT_ID,
@@ -178,6 +178,47 @@ describe('login → callback — the flow record ignores the wall clock', () => 
     expect(flowExists('state-b')).toBe(false);
     setUrl('/callback?code=def&state=state-b');
     await expect(subject.handleCallback()).rejects.toBeInstanceOf(AuthRequiredError);
+  });
+
+  it('keeps the tab s other pending flows when a callback fails with an OAuth error', async () => {
+    const first = seedFlow({ state: 'state-a', nonce: 'nonce-a' });
+    const second = seedFlow({ state: 'state-b', nonce: 'nonce-b', return_to: '/second' });
+    installFetch({ token: () => jsonResponse(tokenResponse({ id_token: idToken({ nonce: second.nonce }) })) });
+    const subject = client();
+
+    setUrl(`/callback?state=${first.state}&error=access_denied`);
+    await expect(subject.handleCallback()).rejects.toBeInstanceOf(CallbackError);
+    expect(flowExists('state-a')).toBe(false);
+    expect(flowExists('state-b')).toBe(true);
+
+    setUrl(`/callback?code=def&state=${second.state}`);
+    await expect(subject.handleCallback()).resolves.toEqual({ returnTo: '/second' });
+    expect(flowExists('state-b')).toBe(false);
+  });
+
+  it('keeps the tab s other pending flows when a callback s token exchange fails', async () => {
+    const first = seedFlow({ state: 'state-a', nonce: 'nonce-a' });
+    const second = seedFlow({ state: 'state-b', nonce: 'nonce-b' });
+    let failFirst = true;
+    installFetch({
+      token: () => {
+        if (failFirst) {
+          failFirst = false;
+          throw new TypeError('Failed to fetch');
+        }
+        return jsonResponse(tokenResponse({ id_token: idToken({ nonce: second.nonce }) }));
+      },
+    });
+    const subject = client();
+
+    setUrl(`/callback?code=abc&state=${first.state}`);
+    await expect(subject.handleCallback()).rejects.toBeInstanceOf(AuthUnavailableError);
+    expect(flowExists('state-a')).toBe(false);
+    expect(flowExists('state-b')).toBe(true);
+
+    setUrl(`/callback?code=def&state=${second.state}`);
+    await expect(subject.handleCallback()).resolves.toEqual({});
+    expect(flowExists('state-b')).toBe(false);
   });
 
   it('keeps at most eight pending flows, evicting the oldest by save order', async () => {
@@ -372,6 +413,110 @@ describe('clock jumps in a running session', () => {
     expect(calls.tokenCalls).toHaveLength(2);
   });
 
+  it('does not hand out a refreshed token whose monotonic deadline already passed mid-POST', async () => {
+    // The refresh POST stalls longer than `expires_in`. The rotated refresh
+    // token must still be persisted (clearing refresh_pending), while the dead
+    // access token is NOT returned — the next call rotates cleanly with the
+    // stored successor.
+    const clock = deviceClock();
+    seedSession({ expires_at: nowSec() - 10, refresh_token: 'refresh-old' });
+    const stalledBody = tokenResponse({ refresh_token: 'refresh-rotated' });
+    const freshBody = tokenResponse({ refresh_token: 'refresh-final' });
+    let attempt = 0;
+    const calls = installFetch({
+      token: () => {
+        attempt += 1;
+        if (attempt === 1) {
+          clock.advance(600);
+          return jsonResponse(stalledBody);
+        }
+        return jsonResponse(freshBody);
+      },
+    });
+    const subject = client();
+
+    const first = await subject.getAccessToken().catch((err: unknown) => err);
+    expect(first).toBeInstanceOf(AuthUnavailableError);
+    expect((first as AuthUnavailableError).reason).toBe('network_error');
+    expect(readStored()?.refresh_token).toBe('refresh-rotated');
+    expect(readStored()?.refresh_pending).toBeUndefined();
+    expect(readStored()?.expires_at).toBe(readStored()?.obtained_at);
+    expect(subject.isAuthenticated()).toBe(true);
+
+    // A freshly loaded document (reload / another tab) must ALSO see the
+    // stalled token as expired and rotate with the stored successor instead of
+    // handing out the dead access token.
+    const reloaded = client();
+    expect(reloaded.isAuthenticated()).toBe(true);
+    await expect(reloaded.getAccessToken()).resolves.toBe(freshBody['access_token']);
+    expect(calls.tokenCalls).toHaveLength(2);
+    expect(calls.tokenCalls[1]?.get('refresh_token')).toBe('refresh-rotated');
+  });
+
+  it('does not hand a stalled refresh token to a queued second tab waiting on Web Locks', async () => {
+    installWebLocks();
+    const clock = deviceClock();
+    seedSession({ expires_at: nowSec() - 10, refresh_token: 'refresh-old' });
+    const stalledGate = deferred<Response>();
+    const stalledBody = tokenResponse({ refresh_token: 'refresh-rotated' });
+    const freshBody = tokenResponse({ refresh_token: 'refresh-final' });
+    let attempt = 0;
+    const calls = installFetch({
+      token: () => {
+        attempt += 1;
+        if (attempt === 1) return stalledGate.promise;
+        return jsonResponse(freshBody);
+      },
+    });
+    const tabA = client();
+    const tabB = client();
+
+    const fromA = tabA.getAccessToken();
+    await vi.waitFor(() => {
+      expect(calls.tokenCalls).toHaveLength(1);
+    });
+    const fromB = tabB.getAccessToken();
+
+    clock.advance(600);
+    stalledGate.resolve(jsonResponse(stalledBody));
+
+    const errA = await fromA.catch((err: unknown) => err);
+    expect(errA).toBeInstanceOf(AuthUnavailableError);
+    expect((errA as AuthUnavailableError).reason).toBe('network_error');
+
+    await expect(fromB).resolves.toBe(freshBody['access_token']);
+    expect(calls.tokenCalls).toHaveLength(2);
+    expect(calls.tokenCalls[1]?.get('refresh_token')).toBe('refresh-rotated');
+  });
+
+  it('marks a stalled code-exchange token expired so a reloaded page rotates instead of serving it', async () => {
+    const clock = deviceClock();
+    const flow = seedFlow();
+    const stalledBody = tokenResponse({
+      id_token: idToken({ nonce: flow.nonce }),
+      refresh_token: 'refresh-from-callback',
+    });
+    const freshBody = tokenResponse({ refresh_token: 'refresh-after-reload' });
+    const calls = installFetch({
+      token: (body) => {
+        if (body.get('grant_type') === 'authorization_code') {
+          clock.advance(600);
+          return jsonResponse(stalledBody);
+        }
+        return jsonResponse(freshBody);
+      },
+    });
+    setUrl(`/callback?code=abc&state=${flow.state}`);
+    await client().handleCallback();
+
+    expect(readStored()?.expires_at).toBe(readStored()?.obtained_at);
+    const reloaded = client();
+    expect(reloaded.isAuthenticated()).toBe(true);
+    await expect(reloaded.getAccessToken()).resolves.toBe(freshBody['access_token']);
+    expect(calls.tokenCalls).toHaveLength(2);
+    expect(calls.tokenCalls[1]?.get('refresh_token')).toBe('refresh-from-callback');
+  });
+
   it('does not refresh for a backward jitter of up to five seconds', async () => {
     const clock = deviceClock();
     const record = seedSession({ expires_at: nowSec() + 600, obtained_at: nowSec() });
@@ -448,6 +593,34 @@ describe('clock jumps in a running session', () => {
 
     clock.advance(470); // 570 s real age: inside the margin of the real expiry
     expect(subject.isAuthenticated()).toBe(false);
+  });
+
+  it('does not re-serve a dead token in a new document after a backward jump (no refresh token)', async () => {
+    const clock = installClock((serverNowSec() + DAY_SEC) * 1000); // device clock one day fast
+    const record = seedSession({ refresh_token: undefined, expires_at: nowSec() + 600, obtained_at: nowSec() });
+    installFetch();
+    await expect(client().getAccessToken()).resolves.toBe(record.access_token);
+
+    clock.advance(120);
+    clock.jump(-DAY_SEC); // the clock is corrected
+
+    // A new document (reload) that first sees the record after the jump cannot
+    // know its age, stays unauthenticated across repeated calls, and ends it.
+    for (let reload = 0; reload < 3; reload += 1) {
+      clock.advance(600);
+      const page = client();
+      expect(page.isAuthenticated()).toBe(false);
+      // A second passive read in the same document must NOT flip to true after
+      // the first read populated the monotonic map.
+      expect(page.isAuthenticated()).toBe(false);
+    }
+
+    const page = client();
+    expect(page.isAuthenticated()).toBe(false);
+    const err = await page.getAccessToken().catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AuthRequiredError);
+    expect((err as AuthRequiredError).reason).toBe('session_ended');
+    expect(readStored()).toBeNull();
   });
 
   it('anchors a token on its first sight even when a clock rule already refuses it', async () => {

@@ -304,8 +304,11 @@ await hesabim.login({ returnTo: '/raporlar?sayfa=2' })
 
 - `returnTo` yalnızca **aynı origin'deki** bir yol olabilir; başka origin,
   `javascript:` vb. sessizce yok sayılır (açık yönlendirme koruması).
-- `login()` yalnızca keşif belgesi alınamazsa reddeder (`AuthUnavailableError`)
-  → "Giriş servisine ulaşılamıyor, tekrar dene" göster.
+- `login()` keşif belgesi alınamazsa (`discovery_failed`) ya da tarayıcı
+  `sessionStorage`'a yazamıyorsa (`storage_unavailable`)
+  `AuthUnavailableError` ile reddeder — `reason`'a göre "Giriş servisine
+  ulaşılamıyor, tekrar dene" ya da "Tarayıcı ayarların girişe izin vermiyor"
+  göster (§5.4).
 
 Giriş butonu: genelde `returnTo: location.pathname + location.search`.
 
@@ -415,6 +418,7 @@ doğru mesajı göstermek için mesaj metnini AYRIŞTIRMA, `reason`'a bak:
 | `network_error`, `discovery_failed`, `token_endpoint_error` | `AuthUnavailableError` | Ağ / IdP geçici sorunu | "Bağlantı sorunu, tekrar dene" |
 | `storage_unavailable` | `AuthUnavailableError` | Tarayıcı depolamaya yazmıyor (gizli mod, engel) | "Tarayıcı ayarların girişe izin vermiyor" |
 | `session_changed` | `AuthUnavailableError` | Yenileme hazırlanırken ya da yoldayken başka bir giriş oturumu değiştirdi; yeni oturum canlı (kendini yenileyebilir) | Tekrar dene — girişe YÖNLENDİRME |
+| `unknown` | ikisi de | Hata `reason` verilmeden oluşturuldu (uygulama kodu) | Genel hata / tekrar dene |
 
 Tipler `AuthRequiredReason` / `AuthUnavailableReason` olarak hem core'dan hem
 `@hayrat/hesabim-vue`'dan export edilir. `reason` asla sunucu metni, claim ya da
@@ -499,6 +503,10 @@ alırsan, ağdaki her titremede tüm kullanıcılar giriş ekranına atılır.
   sayıp tüm oturum ailesini iptal ederdi. Bu durumda **sonraki**
   `getAccessToken()` oturumu temizler ve `AuthRequiredError` fırlatır: kullanıcı
   bir kez yeniden giriş yapar (IdP oturumu açıksa bu sessiz bir yönlendirmedir).
+  (İstisna: yanıt geciktiği için dönen access token süresi dolmuşsa ama yeni
+  refresh token güvenle saklandıysa — `network_error` — ya da araya başka bir
+  giriş girdiyse — `session_changed` — sonraki `getAccessToken()` oturumu
+  silmeden yeni token ile devam eder.)
 
 Yani "tekrar dene" butonu her durumda doğru tepkidir; ikinci denemede
 `AuthRequiredError` gelirse normal `login()` yoluna düşer.
@@ -856,16 +864,23 @@ refresh ve süren oturum bozulmaz:
 - `clockSkewSec` ayarı artık **etkisizdir** (kabul edilir, bir şey yapmaz);
   konfigürasyondan silebilirsin.
 
-Bilinen iki sınır: (1) token yaşından küçük bir geri sıçramanın ardından sayfa
+Bilinen üç sınır: (1) token yaşından küçük bir geri sıçramanın ardından sayfa
 yenilenirse (ya da oturumu sıçramadan sonra ilk kez okuyan yeni bir sekmede —
-monoton saat yalnız token'ı sıçramadan önce görmüş sayfayı korur) en fazla
-~10 dk süresi geçmiş bir access token verilebilir — API 401
-döner. 401 tek başına yenileme başlatmaz: SDK, token'ın yerel süresi (cihaz
-saati ya da monoton saat) dolduğunda yeniler ve durum kendiliğinden düzelir; (2) `offline_access` yoksa saatin ileri
-sıçraması oturumu yerelde bitirir (`isAuthenticated()` false) — yenileyecek
-token yoktur. Geri sıçrama ise oturumu bitirmez: access token gerçek süresi
-dolana kadar (sayfa yenilendiyse en fazla kendi ömrü kadar, bkz. 1) verilir,
-sonra oturum sıçrama olmasaydı nasıl bitecekse öyle biter.
+monoton saat yalnız token'ı sıçramadan önce görmüş sayfayı korur) süresi dolmuş
+bir access token en fazla kendi ömrü boyunca (10 dk'dan az, cihaz saati
+`expires_at`'e ulaşana kadar) verilebilir — API 401 döner. 401 tek başına
+yenileme başlatmaz: SDK, token'ın yerel süresi (cihaz saati ya da monoton saat)
+dolduğunda yeniler ve durum kendiliğinden düzelir; (2) `offline_access` yoksa
+saatin ileri sıçraması oturumu yerelde bitirir (`isAuthenticated()` false) —
+yenileyecek token yoktur. Geri sıçrama, token'ı sıçramadan önce görmüş bir
+sayfada oturumu bitirmez (monoton saat gerçek süresi dolana kadar sunar, sonra
+bitirir); oturumu token yaşından büyük bir geri sıçramadan *sonra* ilk kez
+okuyan yeni bir sayfa/sekme ise token'ın yaşını bilemeyeceği için oturumu
+yerelde bitirir (daha küçük bir geri sıçrama sonrası yenilemede en fazla kendi
+ömrü kadar sunulup biter, bkz. 1); (3) `performance.now()`'ı durduran bir
+işletim sistemi uykusu tam token POST'u sırasında yaşanır ve gecikmiş yanıt
+yine de dönerse monoton kontrol bunu göremez — API 401 döner, yerel süre
+dolunca SDK yeniler.
 
 ### 8.3 Kesinlikle olmayanlar (tasarım kararı)
 
